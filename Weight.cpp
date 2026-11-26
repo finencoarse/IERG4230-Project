@@ -1,4 +1,4 @@
-#include "HX711.h"
+#include "Weight.h"
 
 HX711::HX711(byte dout, byte pd_sck, byte gain) {
   PD_SCK = pd_sck;

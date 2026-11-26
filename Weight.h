@@ -1,5 +1,5 @@
-#ifndef HX711_h
-#define HX711_h
+#ifndef Weight_h
+#define Weight_h
 
 #include "Arduino.h"
 

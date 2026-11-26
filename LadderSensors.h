@@ -3,8 +3,8 @@
 
 #include <Arduino.h>
 #include "Config.h"
-#include "HX711.h"
-#include "LIS3DSH.h"
+#include "Weight.h"
+#include "MEMS3AXIS.h"
 
 struct SensorTelemetry {
   // Weight

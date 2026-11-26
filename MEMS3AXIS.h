@@ -1,5 +1,5 @@
-#ifndef LIS3DSH_h
-#define LIS3DSH_h
+#ifndef MEMS3AXIS_h
+#define MEMS3AXIS_h
 
 #include <Arduino.h>
 

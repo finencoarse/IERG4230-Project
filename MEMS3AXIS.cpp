@@ -1,4 +1,4 @@
-#include "LIS3DSH.h"
+#include "MEMS3AXIS.h"
 #include <Wire.h>
 
 #define LIS3DSH_ADDR_SEL_HIGH 0x1D
