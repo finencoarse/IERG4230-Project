@@ -1,0 +1,88 @@
+#ifndef CONFIG_H
+#define CONFIG_H
+
+#include <Arduino.h>
+
+// ===================== HARDWARE MODE =====================
+// 0 = Single HX711 board using Ch A (Left, gain 128) & Ch B (Right, gain 32)
+//     Matches your HX711-BF schematic (JC8: A+/A-, B+/B-).
+// 1 = Two separate HX711 boards (Left on GPIO12, Right on GPIO4, shared SCK on GPIO13)
+#define USE_DUAL_HX711 0
+
+// ===================== PIN ASSIGNMENTS (ESP8266-12E/F) =====================
+// I2C Bus (SSD1306 OLED @ 0x3C + LIS3DSH @ 0x1D)
+#define PIN_I2C_SDA        2    // GPIO2 (D4) - Boot HIGH (I2C pull-up)
+#define PIN_I2C_SCL        0    // GPIO0 (D3) - Boot HIGH (I2C pull-up)
+
+// Buzzer & Status LED
+#define PIN_BUZZER         14   // GPIO14 (D5)
+#define PIN_LED_ALARM      16   // GPIO16 (D0) - Onboard LED (active LOW)
+
+// HX711 Load Cell ADC
+#define PIN_HX711_SCK      13   // GPIO13 (D7)
+#define PIN_HX711_DT_L     12   // GPIO12 (D6)
+#if USE_DUAL_HX711
+  #define PIN_HX711_DT_R   4    // GPIO4  (D2)
+  #define PIN_US_TRIG      15   // GPIO15 (D8) - Needs 10k pulldown to GND
+  #define PIN_ACK_BTN      A0   // Analog pin: wire 3.3V -> btn -> A0 with 10k pulldown
+  #define ACK_BTN_IS_ANALOG 1
+#else
+  #define PIN_US_TRIG      4    // GPIO4  (D2)
+  #define PIN_ACK_BTN      15   // GPIO15 (D8) - Active HIGH btn to 3.3V + 10k pulldown to GND
+  #define ACK_BTN_IS_ANALOG 0
+#endif
+
+// HC-SR04 Ultrasonic Sensor (Power VCC from 5V Vin; use 1k/2k divider on ECHO -> 3.3V!)
+#define PIN_US_ECHO        5    // GPIO5  (D1)
+
+// OLED Display
+#define OLED_WIDTH         128
+#define OLED_HEIGHT        64
+#define OLED_I2C_ADDR      0x3C
+
+// ===================== WIFI & LADDER IDENTITY =====================
+#define WIFI_STA_SSID      "AP1"
+#define WIFI_STA_PASS      "12341234"
+#define WIFI_CONNECT_TIMEOUT_MS 10000UL
+
+// Fallback SoftAP if router is unavailable during demo
+#define WIFI_AP_SSID       "SmartLadder-01"
+#define WIFI_AP_PASS       "12345678"
+
+// Assigned GPS / Zone Coordinates (Cannot be derived from 3-axis accelerometer)
+#define LADDER_ID          "LADDER-01"
+#define LADDER_LAT         22.4196f   // e.g., CUHK campus demo coordinates
+#define LADDER_LNG         114.2068f
+
+// ===================== CALIBRATION & THRESHOLDS =====================
+// Weight (in grams for scale-model demo; adjust for full-size load cells)
+#define HX711_SCALE_LEFT   321.44f    // Ch A, Gain 128
+#if USE_DUAL_HX711
+  #define HX711_SCALE_RIGHT 321.44f   // 2nd HX711 Ch A, Gain 128
+#else
+  #define HX711_SCALE_RIGHT 80.36f    // Ch B, Gain 32 (~1/4 of Gain 128)
+#endif
+
+#define WEIGHT_MAX_TOTAL_G     5000.0f  // Overload threshold (5 kg demo; set to 150000.0f for 150 kg)
+#define WEIGHT_MIN_ACTIVE_G    50.0f    // Ignore noise below 50 g when checking L/R balance
+#define WEIGHT_UNBAL_RATIO     0.30f    // 30% difference between L & R triggers unbalance
+#define WEIGHT_UNBAL_MIN_DIFF_G 100.0f  // Minimum absolute L-R difference (g)
+
+// Tilt & Height
+#define TILT_UNBALANCE_DEG     8.0f     // Left-Right rail tilt threshold (degrees)
+#define US_TIMEOUT_US          23520UL  // ~400 cm max range
+#define US_POLL_INTERVAL_MS    250UL    // >200 ms recommended by HC-SR04 datasheet
+#define HEIGHT_DROP_FALL_CM    35.0f    // Sudden drop threshold assisting fall confirmation
+
+// Fall Detection (LIS3DSH @ +/- 8g)
+#define FALL_FREEFALL_G        0.45f    // Magnitude below 0.45g indicates free-fall
+#define FALL_FREEFALL_MIN_MS   40UL     // Must stay in free-fall >= 40 ms
+#define FALL_IMPACT_G          2.20f    // Impact spike > 2.2g
+#define FALL_WINDOW_MS         900UL    // Impact/tilt window after free-fall starts
+#define FALL_SEVERE_TILT_DEG   50.0f    // Severe tilt angle change
+
+// Alarm & Escalation
+#define ACK_ESCALATE_MS        15000UL  // Unacknowledged time before escalating to Web App (15s for demo)
+#define BTN_LONG_PRESS_MS      2500UL   // Hold Ack button 2.5s to Tare scale
+
+#endif
