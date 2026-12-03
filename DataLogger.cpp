@@ -1,4 +1,13 @@
 #include "DataLogger.h"
+#include "Config.h"
+
+// ---- choose the filesystem here (see USE_SPIFFS in config.h) ----
+#if USE_SPIFFS
+  #define LOG_FS SPIFFS      // generic / legacy, built into the core
+#else
+  #include <LittleFS.h>
+  #define LOG_FS LittleFS    // default
+#endif
 
 // ---------------------------------------------------------------
 // begin(): mount flash, create log file, start NTP (best effort)
@@ -10,13 +19,13 @@ bool DataLogger::begin() {
   lastWriteMs = 0;
   logOk = false;
 
-  if (!LittleFS.begin()) {
-    Serial.println(F("[ERR] LittleFS mount failed - event log disabled"));
+  if (!LOG_FS.begin()) {
+    Serial.println(F("[ERR] filesystem mount failed (no FS partition?) - event log disabled"));
     return false;
   }
 
-  if (!LittleFS.exists(LOG_FILE)) {
-    File f = LittleFS.open(LOG_FILE, "w");   // create empty file
+  if (!LOG_FS.exists(LOG_FILE)) {
+    File f = LOG_FS.open(LOG_FILE, "w");   // create empty file
     if (f) f.close();
   }
 
@@ -82,7 +91,7 @@ String DataLogger::buildLine(const LogEvent &e) {
 }
 
 void DataLogger::appendLine(const String &line) {
-  File f = LittleFS.open(LOG_FILE, "a");
+  File f = LOG_FS.open(LOG_FILE, "a");
   if (!f) {
     Serial.println(F("[ERR] log append failed"));
     return;
@@ -97,7 +106,7 @@ void DataLogger::appendLine(const String &line) {
 // Cheaper than rewriting the whole file on every write.
 // ---------------------------------------------------------------
 bool DataLogger::rotateIfNeeded() {
-  File f = LittleFS.open(LOG_FILE, "r");
+  File f = LOG_FS.open(LOG_FILE, "r");
   if (!f) return false;
   size_t sz = f.size();
   f.close();
@@ -105,13 +114,13 @@ bool DataLogger::rotateIfNeeded() {
 
   String keep = readTailRaw(LOG_TAIL_MAX);
 
-  File t = LittleFS.open(LOG_TMP_FILE, "w");
+  File t = LOG_FS.open(LOG_TMP_FILE, "w");
   if (!t) return false;
   t.print(keep);          // already ends with '\n'
   t.close();
 
-  LittleFS.remove(LOG_FILE);
-  LittleFS.rename(LOG_TMP_FILE, LOG_FILE);
+  LOG_FS.remove(LOG_FILE);
+  LOG_FS.rename(LOG_TMP_FILE, LOG_FILE);
 
   Serial.printf("[LOG] rotated, kept %u newest events\n",
                 (unsigned int)LOG_TAIL_MAX);
@@ -128,7 +137,7 @@ String DataLogger::readTailRaw(uint16_t maxLines) {
   uint16_t head = 0;
   uint16_t count = 0;
 
-  File f = LittleFS.open(LOG_FILE, "r");
+  File f = LOG_FS.open(LOG_FILE, "r");
   if (!f) return String();
 
   while (f.available()) {
@@ -160,7 +169,7 @@ String DataLogger::tailJson(uint16_t maxLines) {
 }
 
 uint16_t DataLogger::eventCount() {
-  File f = LittleFS.open(LOG_FILE, "r");
+  File f = LOG_FS.open(LOG_FILE, "r");
   if (!f) return 0;
   uint16_t n = 0;
   while (f.available()) {
@@ -171,8 +180,8 @@ uint16_t DataLogger::eventCount() {
 }
 
 bool DataLogger::clear() {
-  LittleFS.remove(LOG_FILE);
-  File f = LittleFS.open(LOG_FILE, "w");
+  LOG_FS.remove(LOG_FILE);
+  File f = LOG_FS.open(LOG_FILE, "w");
   if (!f) return false;
   f.close();
   lastCode = "";

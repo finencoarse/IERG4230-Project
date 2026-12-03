@@ -81,6 +81,14 @@
 #define FALL_WINDOW_MS         900UL    // Impact/tilt window after free-fall starts
 #define FALL_SEVERE_TILT_DEG   50.0f    // Severe tilt angle change
 
+// ===================== FILESYSTEM =====================
+// 0 = LittleFS  (bundled with esp8266 core >= 2.6, recommended)
+// 1 = SPIFFS    (the "generic" legacy filesystem, deprecated but present
+//                on every esp8266 core - no separate library needed)
+#ifndef USE_SPIFFS
+  #define USE_SPIFFS 1
+#endif
+
 // Alarm & Escalation
 #define ACK_ESCALATE_MS        15000UL  // Unacknowledged time before escalating to Web App (15s for demo)
 #define BTN_LONG_PRESS_MS      2500UL   // Hold Ack button 2.5s to Tare scale

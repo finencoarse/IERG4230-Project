@@ -2,7 +2,7 @@
 #define DATA_LOGGER_H
 
 #include <Arduino.h>
-#include <LittleFS.h>
+#include <FS.h>          // File / fs::FS - the concrete FS is chosen in the .cpp
 #include <time.h>
 
 // ===================== PERSISTENCE SETTINGS =====================
