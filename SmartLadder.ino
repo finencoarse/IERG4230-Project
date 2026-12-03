@@ -6,7 +6,7 @@
  */
 
 #include <Wire.h>
-#include "Config.h"
+#include "config.h"
 #include "Buzzer.h"
 #include "LadderSensors.h"
 #include "AlarmManager.h"
