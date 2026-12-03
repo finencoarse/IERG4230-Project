@@ -7,6 +7,7 @@
 #include "Config.h"
 #include "LadderSensors.h"
 #include "AlarmManager.h"
+#include "DataLogger.h"
 
 struct GasSimData {
   float smokePpm;
@@ -27,7 +28,7 @@ struct PeerLadder {
 
 class LadderWeb {
   public:
-    LadderWeb(LadderSensors &sensors, AlarmManager &alarms);
+    LadderWeb(LadderSensors &sensors, AlarmManager &alarms, DataLogger &history);
     void begin();
     void update();
 
@@ -42,12 +43,15 @@ class LadderWeb {
     void handleApiTare();
     void handleApiGas();
     void handleApiPeerAlert();
+    void handleApiLog();
+    void handleApiLogClear();
 
     void evaluateFireSpread(float &fireLat, float &fireLng, String &spreadDir);
 
     ESP8266WebServer server;
     LadderSensors &sensors;
     AlarmManager &alarms;
+    DataLogger &history;
 
     GasSimData gas1;
     PeerLadder peers[2];

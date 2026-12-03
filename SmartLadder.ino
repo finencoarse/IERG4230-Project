@@ -1,7 +1,8 @@
 /*
  * Smart Ladder IoT Firmware (ESP8266-12E/F)
  * Combines: HX711 Load Cells, LIS3DSH Accelerometer, HC-SR04 Ultrasonic,
- *           SSD1306 OLED, Buzzer, Ack Button, and Embedded Web Application.
+ *           SSD1306 OLED, Buzzer, Ack Button, Embedded Web Application,
+ *           and a flash-backed Event Log (DataLogger).
  */
 
 #include <Wire.h>
@@ -9,12 +10,14 @@
 #include "Buzzer.h"
 #include "LadderSensors.h"
 #include "AlarmManager.h"
+#include "DataLogger.h"          // NEW
 #include "LadderWeb.h"
 
 Buzzer buzzer(PIN_BUZZER, PIN_LED_ALARM);
 LadderSensors sensors;
 AlarmManager alarms(buzzer);
-LadderWeb webApp(sensors, alarms);
+DataLogger history;              // NEW
+LadderWeb webApp(sensors, alarms, history);   // CHANGED: pass history
 
 unsigned long lastLogMs = 0;
 
@@ -29,6 +32,7 @@ void setup() {
 
   alarms.begin();
   sensors.begin();
+  history.begin();               // NEW: mount LittleFS + start NTP
   webApp.begin();
 
   buzzer.setPattern(PATTERN_ACK_CHIRP);
@@ -47,6 +51,21 @@ void loop() {
   }
 
   webApp.update();
+
+  // ---- NEW: persist an event whenever alarm state changes ----
+  const AlarmState &st = alarms.getState();
+  LogEvent ev;
+  ev.up       = millis();
+  ev.epoch    = history.nowEpoch();
+  strncpy(ev.code, alarms.getCodeString().c_str(), sizeof(ev.code) - 1);
+  ev.code[sizeof(ev.code) - 1] = '\0';
+  ev.totalG   = t.weightTotalG;
+  ev.tiltDeg  = t.tiltDeg;
+  ev.heightCm = t.heightValid ? t.heightCm : -1.0f;
+  ev.fall     = t.fallDetected;
+  ev.escalated = st.escalated;
+  ev.acked     = st.acknowledged;
+  history.update(ev);            // edge-triggered, no flash wear in steady state
 
   // Serial telemetry debug every 1 second
   if (millis() - lastLogMs >= 1000UL) {

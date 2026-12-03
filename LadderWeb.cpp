@@ -5,6 +5,7 @@ static const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html>
 <head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Smart Ladder IoT Monitor</title>
 <style>
@@ -56,6 +57,13 @@ static const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
       <div>L3 Smoke: <input id="s3" type="number" value="12"> CO2: <input id="c3" type="number" value="410"></div>
       <button class="red" onclick="sendGas()">Update Gas / Simulate Fire</button>
       <button onclick="presetFire()">Preset Fire Spread</button>
+    </div>
+
+    <div class="card" style="grid-column:1/-1;">
+      <b>Event Log (persisted on flash)</b>
+      <div id="logMeta" style="color:#94a3b8;font-size:.85em;margin:4px 0;">loading...</div>
+      <pre id="logTxt" style="max-height:210px;overflow:auto;font-family:Consolas,monospace;font-size:.8em;line-height:1.6;margin:0;color:#cbd5e1;white-space:pre;"></pre>
+      <button class="red" onclick="clearLog()">Clear Log</button>
     </div>
   </div>
 
@@ -126,14 +134,35 @@ async function poll(){
     drawMap(d);
   }catch(e){}
 }
+function fmtTs(ts, up){
+  const p2=n=>String(n).padStart(2,'0');
+  if(ts>0){ const d=new Date(ts*1000);
+    return p2(d.getMonth()+1)+'-'+p2(d.getDate())+' '+p2(d.getHours())+':'+p2(d.getMinutes())+':'+p2(d.getSeconds()); }
+  return 'up '+p2(Math.floor(up/3600000))+':'+p2(Math.floor(up/60000)%60)+':'+p2(Math.floor(up/1000)%60);
+}
+async function loadLog(){
+  try{
+    const r=await fetch('/api/log?n=30');
+    const d=await r.json();
+    logMeta.textContent=d.count+' events stored on flash';
+    logTxt.textContent = d.events.length
+      ? d.events.slice().reverse().map(e=>
+          fmtTs(e.ts,e.up)+'  '+e.c.padEnd(18)+
+          'w='+String(e.w).padStart(5)+'g  tilt='+String(e.tilt).padStart(4)+'d  h='+String(e.h).padStart(5)+'cm'
+          +(e.esc?'  [ESCALATED]':'')+(e.ack?'  [ACK]':'')).join('\n')
+      : '(no events yet)';
+  }catch(e){}
+}
+async function clearLog(){ await fetch('/api/log/clear',{method:'POST'}); loadLog(); }
+setInterval(loadLog,5000); loadLog();
 setInterval(poll,1000); poll();
 </script>
 </body>
 </html>
 )rawliteral";
 
-LadderWeb::LadderWeb(LadderSensors &s, AlarmManager &a)
-  : server(80), sensors(s), alarms(a),
+LadderWeb::LadderWeb(LadderSensors &s, AlarmManager &a, DataLogger &h)
+  : server(80), sensors(s), alarms(a), history(h),
     incomingPeerAlert(false), prevFireLat(0), prevFireLng(0), hasPrevFire(false) {
   gas1 = {10.0f, 420.0f, 20.0f, false};
   peers[0] = {"LADDER-02", 22.4201f, 114.2076f, 15.0f, 430.0f, 25.0f, false};
@@ -170,6 +199,8 @@ void LadderWeb::begin() {
   server.on("/api/tare", HTTP_POST, [this]() { handleApiTare(); });
   server.on("/api/gas", HTTP_POST, [this]() { handleApiGas(); });
   server.on("/api/peer_alert", HTTP_POST, [this]() { handleApiPeerAlert(); });
+  server.on("/api/log", HTTP_GET, [this]() { handleApiLog(); });            // NEW
+  server.on("/api/log/clear", HTTP_POST, [this]() { handleApiLogClear(); }); // NEW
 
   server.begin();
 }
@@ -228,6 +259,25 @@ void LadderWeb::handleApiPeerAlert() {
     incomingPeerAlert = true;
   }
   server.send(200, "application/json", "{\"ok\":true}");
+}
+
+// NEW: return the newest N persistent events
+void LadderWeb::handleApiLog() {
+  uint16_t n = LOG_TAIL_MAX;
+  if (server.hasArg("n")) {
+    long v = server.arg("n").toInt();
+    if (v > 0 && v <= LOG_TAIL_MAX) n = (uint16_t)v;
+  }
+  String body = history.tailJson(n);
+  server.send(200, "application/json",
+              "{\"count\":" + String(history.eventCount()) +
+              ",\"events\":" + body + "}");
+}
+
+// NEW: wipe the log file
+void LadderWeb::handleApiLogClear() {
+  bool ok = history.clear();
+  server.send(200, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false}");
 }
 
 void LadderWeb::evaluateFireSpread(float &fireLat, float &fireLng, String &spreadDir) {
