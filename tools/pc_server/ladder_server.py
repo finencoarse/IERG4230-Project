@@ -9,6 +9,7 @@ your browser.
     python ladder_server.py            # auto-detects the Arduino COM port
     python ladder_server.py --com COM5 # force a port
     python ladder_server.py --port 9000 --no-browser
+    python ladder_server.py --debug    # echo every raw serial line
 
 Serial line it expects (1 Hz, from SmartLadder.ino on the AVR build):
     L:12.3g R:45.6g Tilt:1.8d H:286.4cm |a|:1.01g Alm:OK link:0
@@ -16,6 +17,7 @@ Serial line it expects (1 Hz, from SmartLadder.ino on the AVR build):
 import argparse, json, math, re, sys, threading, time, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+DEBUG = False          # --debug: echo every serial line and whether it parsed
 MAXLAD, MINACT, TILT_MAX = 5000.0, 50.0, 8.0
 UNBAL_RATIO, UNBAL_DIFF = 0.30, 100.0
 PORT = 8766
@@ -432,11 +434,16 @@ def serial_worker(port, baud):
                 print("  serial   : %s @ %d baud (connected)" % (port, baud), flush=True)
                 while True:
                     raw = ser.readline().decode("utf-8", "ignore").strip()
-                    if raw:
-                        if apply_line(raw):
-                            LINK_ERR = 0
-                        elif "No data" not in raw and raw.startswith("==="):
-                            print("  board    :", raw, flush=True)
+                    if not raw:
+                        continue
+                    if apply_line(raw):
+                        LINK_ERR = 0
+                        if DEBUG:
+                            print("  rx  OK   " + raw, flush=True)
+                    elif raw.startswith("==="):
+                        print("  board    : " + raw, flush=True)
+                    elif DEBUG:
+                        print("  rx  ???  " + repr(raw), flush=True)
         except Exception as exc:
             SERIAL_OK = False
             print("  serial   : %s (retrying in 3 s)" % exc, flush=True)
@@ -568,7 +575,12 @@ def main():
     ap.add_argument("--port", type=int, default=PORT)
     ap.add_argument("--no-browser", action="store_true")
     ap.add_argument("--no-serial", action="store_true")
+    ap.add_argument("--debug", action="store_true",
+                    help="echo every serial line: 'rx OK <line>' when parsed, "
+                         "'rx ??? <line>' when the format did not match")
     a = ap.parse_args()
+    global DEBUG
+    DEBUG = a.debug
 
     print("=" * 58)
     print("  Smart Ladder - PC bridge")

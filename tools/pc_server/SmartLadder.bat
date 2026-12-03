@@ -12,6 +12,7 @@ rem  Optional arguments, e.g.  SmartLadder.bat --com COM5
 rem    --com COMx     force a serial port   (default: auto-detect)
 rem    --port 9000    change the web port   (default: 8766)
 rem    --no-serial    demo data only, no board needed
+rem    --debug        echo every serial line (use this when it says NO SERIAL)
 rem ---------------------------------------------------------------------
 
 set "PYDIR=%~dp0python"
