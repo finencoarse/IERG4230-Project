@@ -9,10 +9,25 @@
 // 1 = Two separate HX711 boards (Left on GPIO12, Right on GPIO4, shared SCK on GPIO13)
 #define USE_DUAL_HX711 0
 
+// ===================== BOARD SELECT =====================
+// The same firmware runs on two different boards:
+//   ESP8266  : WiFi + web dashboard + flash event log (does everything)
+//   Arduino Nano (IERG4230 project board): sensors only, streams to the ESP
+//              over I2C (SW66 must be ON). No WiFi, no filesystem on AVR.
+#if defined(ARDUINO_ARCH_ESP8266)
+  #define BOARD_HAS_NETWORK 1
+#elif defined(__AVR__)
+  #define BOARD_HAS_NETWORK 0
+#else
+  #define BOARD_HAS_NETWORK 1
+#endif
+
+#if BOARD_HAS_NETWORK
 // ===================== PIN ASSIGNMENTS (ESP8266-12E/F) =====================
 // I2C Bus (SSD1306 OLED @ 0x3C + LIS3DSH @ 0x1D)
 #define PIN_I2C_SDA        2    // GPIO2 (D4) - Boot HIGH (I2C pull-up)
 #define PIN_I2C_SCL        0    // GPIO0 (D3) - Boot HIGH (I2C pull-up)
+#define I2C_BEGIN()        Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL)
 
 // Buzzer & Status LED
 #define PIN_BUZZER         14   // GPIO14 (D5)
@@ -35,6 +50,39 @@
 // HC-SR04 Ultrasonic Sensor (Power VCC from 5V Vin; use 1k/2k divider on ECHO -> 3.3V!)
 #define PIN_US_ECHO        5    // GPIO5  (D1)
 
+// Ack button wiring: ESP board uses an external 10k pulldown, active HIGH
+#define BTN_ACTIVE_HIGH    1
+#define BTN_USE_PULLUP     0
+#define USE_OLED           1
+
+#else   // ---------------- Arduino Nano on the IERG4230 project board ----------
+// The board's sensor header only exposes NA0..NA3, NA6, NA7 and ND3..ND6.
+// NA6/NA7 are ANALOG-INPUT-ONLY: fine for a DOUT input, never for an output.
+#define PIN_I2C_SDA        A4      // NA4 - fixed by the board (shared with ESP)
+#define PIN_I2C_SCL        A5      // NA5
+#define I2C_BEGIN()        Wire.begin()     // AVR core takes no pin arguments
+
+#define PIN_HX711_SCK      A0      // NA0
+#define PIN_HX711_DT_L     A1      // NA1
+#if USE_DUAL_HX711
+  #define PIN_HX711_DT_R   A6      // NA6 (input only - ok for DOUT)
+  #define PIN_US_TRIG      4       // ND4 (keeps NA2 free)
+#else
+  #define PIN_US_TRIG      A2      // NA2
+#endif
+#define PIN_US_ECHO        A3      // NA3 (HC-SR04 is 5V, Nano is 5V -> direct)
+#define PIN_BUZZER         3       // ND3 - also drives LED1 on the board
+#define PIN_LED_ALARM      3       // buzzer pin doubles as the visual alarm
+#define PIN_ACK_BTN        2       // ND2 - on-board switch SW11, no wiring
+#define ACK_BTN_IS_ANALOG  0
+#define BTN_ACTIVE_HIGH    0       // the on-board switch pulls the pin to GND
+#define BTN_USE_PULLUP     1
+// The 128x64 framebuffer is malloc'd at begin() and costs 1 KB of the Nano's
+// 2 KB RAM (static usage is already ~800 B). If the board resets or hangs,
+// set this to 0: the OLED stays blank, Serial + buzzer + LED keep working.
+#define USE_OLED           1
+#endif  // BOARD_HAS_NETWORK
+
 // OLED Display
 #define OLED_WIDTH         128
 #define OLED_HEIGHT        64
@@ -53,6 +101,11 @@
 #define LADDER_ID          "LADDER-01"
 #define LADDER_LAT         22.4196f   // e.g., CUHK campus demo coordinates
 #define LADDER_LNG         114.2068f
+
+// ===================== NANO -> ESP LINK (I2C) =====================
+// The Nano is the I2C master and pushes a fixed 18-byte packet; the ESP8266
+// listens as a slave. SW66 on the project board must be ON (down position).
+#define ESP_I2C_ADDR       0x42
 
 // ===================== CALIBRATION & THRESHOLDS =====================
 // Weight (in grams for scale-model demo; adjust for full-size load cells)

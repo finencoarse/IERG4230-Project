@@ -1,3 +1,9 @@
+#include "Config.h"
+
+// This translation unit is ESP8266-only (WiFi + web server). The Nano build
+// still has the file in the sketch folder, so it must compile to nothing.
+#if BOARD_HAS_NETWORK
+
 #include "LadderWeb.h"
 #include <math.h>
 
@@ -683,7 +689,7 @@ void LadderWeb::handleApiStatus() {
   json += "\"fall\":"       + String(t.fallDetected ? "true" : "false") + "},";
 
   json += "\"alarm\":{";
-  json += "\"code\":\"" + alarms.getCodeString() + "\",";
+  json += String("\"code\":\"") + alarms.getCodeString() + "\",";
   json += "\"active\":"    + String(st.active ? "true" : "false") + ",";
   json += "\"acked\":"     + String(st.acknowledged ? "true" : "false") + ",";
   json += "\"escalated\":" + String(st.escalated ? "true" : "false") + "},";
@@ -712,3 +718,5 @@ void LadderWeb::handleApiStatus() {
   json += "}";
   server.send(200, "application/json", json);
 }
+
+#endif  // BOARD_HAS_NETWORK

@@ -31,14 +31,16 @@ class AlarmManager {
   public:
     AlarmManager(Buzzer &buzzer);
     bool begin();
-    void update(const SensorTelemetry &t, bool gasHazard, bool peerAlert, const String &ipAddr);
+    // ipAddr is a plain C string: the ESP passes webApp.getIpString().c_str()
+    // and the Nano passes "", which keeps AVR clear of String allocations.
+    void update(const SensorTelemetry &t, bool gasHazard, bool peerAlert, const char *ipAddr);
     void acknowledge();
     const AlarmState& getState() const { return state; }
-    String getCodeString() const;
+    const char *getCodeString() const;   // returns a string literal, no heap
 
   private:
     void pollButton();
-    void renderOled(const SensorTelemetry &t, const String &ipAddr);
+    void renderOled(const SensorTelemetry &t, const char *ipAddr);
 
     Buzzer &buzzer;
     Adafruit_SSD1306 display;

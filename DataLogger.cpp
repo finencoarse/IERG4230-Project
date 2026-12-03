@@ -1,5 +1,10 @@
-#include "DataLogger.h"
 #include "Config.h"
+
+// The event log needs a filesystem; the AVR (Nano) has none, so this whole
+// file compiles to nothing on that target.
+#if BOARD_HAS_NETWORK
+
+#include "DataLogger.h"
 
 // ---- choose the filesystem here (see USE_SPIFFS in config.h) ----
 #if USE_SPIFFS
@@ -189,3 +194,5 @@ bool DataLogger::clear() {
   Serial.println(F("[LOG] cleared"));
   return true;
 }
+
+#endif  // BOARD_HAS_NETWORK

@@ -12,12 +12,20 @@ AlarmManager::AlarmManager(Buzzer &bz)
 
 bool AlarmManager::begin() {
 #if !ACK_BTN_IS_ANALOG
-  pinMode(PIN_ACK_BTN, INPUT); // External 10k pulldown on GPIO15
+  #if BTN_USE_PULLUP
+    pinMode(PIN_ACK_BTN, INPUT_PULLUP); // Nano: on-board switch SW11 to GND
+  #else
+    pinMode(PIN_ACK_BTN, INPUT);        // ESP: external 10k pulldown
+  #endif
 #endif
+#if USE_OLED
   if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR)) {
     Serial.println(F("[ERR] SSD1306 OLED allocation failed"));
     return false;
   }
+#else
+  return true;   // OLED disabled: no 1 KB framebuffer allocated
+#endif
   display.clearDisplay();
   display.setTextSize(1);
   display.setTextColor(WHITE);
@@ -40,8 +48,10 @@ void AlarmManager::pollButton() {
   state.tareRequested = false;
 #if ACK_BTN_IS_ANALOG
   bool pressed = (analogRead(PIN_ACK_BTN) > 512);
-#else
+#elif BTN_ACTIVE_HIGH
   bool pressed = (digitalRead(PIN_ACK_BTN) == HIGH);
+#else
+  bool pressed = (digitalRead(PIN_ACK_BTN) == LOW);
 #endif
   unsigned long now = millis();
 
@@ -62,7 +72,7 @@ void AlarmManager::pollButton() {
   btnPrevPressed = pressed;
 }
 
-void AlarmManager::update(const SensorTelemetry &t, bool gasHazard, bool peerAlert, const String &ipAddr) {
+void AlarmManager::update(const SensorTelemetry &t, bool gasHazard, bool peerAlert, const char *ipAddr) {
   pollButton();
 
   // Priority ranking (highest severity wins)
@@ -128,25 +138,32 @@ void AlarmManager::update(const SensorTelemetry &t, bool gasHazard, bool peerAle
   }
 }
 
-String AlarmManager::getCodeString() const {
+const char *AlarmManager::getCodeString() const {
+  // Plain literals: on ESP8266 string constants already live in flash, and on
+  // AVR they are far cheaper than the F() macro for a return value.
   switch (state.code) {
-    case ALM_OK:                return F("OK");
-    case ALM_WEIGHT_UNBAL:      return F("WT UNBALANCE");
-    case ALM_HEIGHT_TILT_UNBAL: return F("TILT UNBALANCE");
-    case ALM_OVERLOAD:          return F("OVERLOAD");
-    case ALM_PEER_WARNING:      return F("PEER ALERT");
-    case ALM_GAS_HAZARD:        return F("GAS HAZARD");
-    case ALM_FALL_DETECTED:     return F("FALL DETECTED");
-    default:                    return F("UNKNOWN");
+    case ALM_OK:                return "OK";
+    case ALM_WEIGHT_UNBAL:      return "WT UNBALANCE";
+    case ALM_HEIGHT_TILT_UNBAL: return "TILT UNBALANCE";
+    case ALM_OVERLOAD:          return "OVERLOAD";
+    case ALM_PEER_WARNING:      return "PEER ALERT";
+    case ALM_GAS_HAZARD:        return "GAS HAZARD";
+    case ALM_FALL_DETECTED:     return "FALL DETECTED";
+    default:                    return "UNKNOWN";
   }
 }
 
-void AlarmManager::renderOled(const SensorTelemetry &t, const String &ipAddr) {
+void AlarmManager::renderOled(const SensorTelemetry &t, const char *ipAddr) {
+#if !USE_OLED
+  (void)t; (void)ipAddr;
+  return;
+#endif
   display.clearDisplay();
   display.setCursor(0, 0);
   display.print(F(LADDER_ID));
   display.print(F(" "));
-  display.println(ipAddr);
+  if (ipAddr && ipAddr[0]) display.println(ipAddr);
+  else display.println(F("NANO"));
 
   display.setCursor(0, 12);
   display.print(F("L:"));
