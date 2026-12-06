@@ -146,7 +146,10 @@ async function loadFleet(){
   $('fleetSub').textContent = rows.length + ' ladders - tap a card to open';
 
   const b = $('banner');
-  if (d.alarm.escalated){
+  if (d.link && d.link.ok === false){
+    b.style.display='block'; b.style.background='#1e293b'; b.style.color='#cbd5e1';
+    b.textContent = 'NO DATA FROM THE NANO - I2C link down (SW66 up? ESP not flashed? wrong address?)';
+  } else if (d.alarm.escalated){
     b.style.display='block'; b.style.background='#7f1d1d'; b.style.color='#fecaca';
     b.textContent = 'EMERGENCY ESCALATION: ' + d.id + ' unacknowledged (' + d.alarm.code + ') - peers alerted';
   } else if (d.alarm.active){
@@ -451,8 +454,15 @@ void LadderWeb::handleApiAck() {
 }
 
 void LadderWeb::handleApiTare() {
+#if USE_NANO_LINK
+  // Gateway build: the load cells hang off the Nano. Taring here would clock
+  // pins that are not connected and block the web server for ~1 s. Use the
+  // Nano's SW11 long-press (2.5 s) instead.
+  server.send(200, "application/json", "{\"ok\":false,\"err\":\"tare on Nano (SW11 2.5s)\"}");
+#else
   sensors.tareWeights();
   server.send(200, "application/json", "{\"ok\":true}");
+#endif
 }
 
 // Legacy endpoint kept for the fire-spread demo (writes ladder 1 + both peers)
@@ -698,6 +708,14 @@ void LadderWeb::handleApiStatus() {
   json += "\"active\":" + String((fLat != 0.0f) ? "true" : "false") + ",";
   json += "\"lat\":"    + String(fLat, 5) + ",\"lng\":" + String(fLng, 5) + ",";
   json += "\"spread\":\"" + spread + "\"},";
+
+  json += "\"link\":{";
+#if USE_NANO_LINK
+  json += "\"ok\":" + String(sensors.linkAlive() ? "true" : "false") + ",";
+  json += "\"seq\":" + String((unsigned)sensors.linkSeq()) + "},";
+#else
+  json += "\"ok\":true,\"seq\":0},";   // single-board build: link not used
+#endif
 
   json += "\"peers\":[";
   for (int i = 0; i < 2; i++) {

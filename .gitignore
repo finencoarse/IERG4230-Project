@@ -1,0 +1,8 @@
+# build / test artifacts
+sim/out/
+sim/*.exe
+sim/*.o
+tools/.build*/
+.build*/
+__pycache__/
+*.pyc

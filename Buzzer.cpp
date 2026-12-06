@@ -14,7 +14,10 @@ Buzzer::Buzzer(int pinBuzzer) {
 
 Buzzer::Buzzer(int pinBuzzer, int pinLED) {
   this->pinBuzzer = pinBuzzer;
-  this->pinLED = pinLED;
+  // On the Nano both macros are ND3 (LED1 is hard-wired across the buzzer
+  // pin). Driving the same pin as a status LED would force it HIGH and
+  // hold the buzzer on, so refuse to mirror it.
+  this->pinLED = (pinLED == pinBuzzer) ? -1 : pinLED;
   this->pause = 0;
   this->activePattern = PATTERN_NONE;
   this->lastStepMs = 0;
@@ -22,8 +25,10 @@ Buzzer::Buzzer(int pinBuzzer, int pinLED) {
   this->toneOn = false;
   pinMode(pinBuzzer, OUTPUT);
   digitalWrite(pinBuzzer, LOW);
-  pinMode(pinLED, OUTPUT);
-  digitalWrite(pinLED, HIGH); // Active-LOW off by default on ESP8266 GPIO16
+  if (this->pinLED != -1) {
+    pinMode(this->pinLED, OUTPUT);
+    digitalWrite(this->pinLED, HIGH); // Active-LOW off by default on ESP8266 GPIO16
+  }
 }
 
 void Buzzer::setPattern(AlarmPattern pattern) {

@@ -5,6 +5,7 @@
 #include "Config.h"
 #include "Weight.h"
 #include "MEMS3AXIS.h"
+#include "LinkPacket.h"   // telemetry frame pushed by the Nano
 
 struct SensorTelemetry {
   // Weight
@@ -37,6 +38,15 @@ class LadderSensors {
     void tareWeights();
     void clearFallLatch();
     const SensorTelemetry& getTelemetry() const { return data; }
+
+    // Gateway mode: replace the local readings with a frame received from the
+    // Nano. Returns false (and changes nothing) if the frame is not ours.
+    bool applyLinkPacket(const LinkPacket &p);
+    uint16_t linkSeq() const { return lastLinkSeq; }
+    unsigned long linkAgeMs() const { return lastLinkMs ? (millis() - lastLinkMs) : 0; }
+    bool linkAlive() const {
+      return lastLinkMs != 0 && (millis() - lastLinkMs) < NANO_LINK_TIMEOUT_MS;
+    }
 
   private:
     void updateWeight();
@@ -71,6 +81,10 @@ class LadderSensors {
     // Ultrasonic timing
     unsigned long lastUsMs;
     float prevHeightCm;
+
+    // Nano link bookkeeping (gateway build only, harmless elsewhere)
+    unsigned long lastLinkMs = 0;
+    uint16_t      lastLinkSeq = 0;
 };
 
 #endif

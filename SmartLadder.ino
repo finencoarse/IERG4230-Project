@@ -1,9 +1,11 @@
 /*
  * Smart Ladder IoT Firmware
  *
- *   ESP8266-12E/F  : sensors + WiFi + web dashboard + flash event log
- *   Arduino Nano   : sensors only -> streams to the ESP8266 over I2C
- *                    (IERG4230 main project board, SW66 must be ON)
+ *   Arduino Nano   : owns the sensors + OLED + buzzer + ACK button and
+ *                    pushes one 18-byte frame every 500 ms over I2C.
+ *   ESP8266-12E/F  : WiFi + web dashboard + flash event log. With
+ *                    USE_NANO_LINK=1 it is the I2C SLAVE at 0x42 and reads
+ *                    no sensor of its own; with 0 it reads them itself.
  *
  * Combines: HX711 Load Cells, LIS3DSH Accelerometer, HC-SR04 Ultrasonic,
  *           SSD1306 OLED, Buzzer, Ack Button.
@@ -15,11 +17,29 @@
 #include "LadderSensors.h"
 #include "AlarmManager.h"
 
+#include "LinkPacket.h"
+
 #if BOARD_HAS_NETWORK
   #include "DataLogger.h"
   #include "LadderWeb.h"
-#else
-  #include "LinkPacket.h"
+#endif
+
+#if BOARD_HAS_NETWORK && USE_NANO_LINK
+// The Nano pushes one 18-byte frame every LINK_PUSH_MS. onReceive() runs in
+// the Wire ISR, so it only copies bytes; the decode happens in loop().
+static volatile uint8_t linkBuf[sizeof(LinkPacket)];
+static volatile bool    linkReady = false;
+
+static void IRAM_ATTR onLinkReceive(int count) {
+  if (count != (int)sizeof(LinkPacket)) {        // truncated or foreign write
+    while (Wire.available()) (void)Wire.read();
+    return;
+  }
+  for (uint8_t i = 0; i < sizeof(LinkPacket); i++) {
+    linkBuf[i] = (uint8_t)Wire.read();
+  }
+  linkReady = true;
+}
 #endif
 
 Buzzer buzzer(PIN_BUZZER, PIN_LED_ALARM);
@@ -47,15 +67,28 @@ void setup() {
   Serial.println(F("\n=== Smart Ladder (Nano: sensors -> ESP over I2C) ==="));
 #endif
 
-  // Initialize I2C. On the ESP8266 the pins are configurable (400 kHz);
+  // Initialize I2C. On the ESP8266 the pins are configurable;
   // on the AVR core Wire.begin() takes no arguments (100 kHz fixed).
+#if BOARD_HAS_NETWORK && USE_NANO_LINK
+  // Gateway: the ESP is the SLAVE at ESP_I2C_ADDR. The Nano is the only
+  // master on this bus, so the ESP must not poll the shared sensors.
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, ESP_I2C_ADDR);
+  Wire.setClockStretchLimit(2000);      // tolerate a busy Nano
+  Wire.onReceive(onLinkReceive);
+  Serial.println(F("[LINK] I2C slave 0x42 ready, waiting for the Nano"));
+#else
   I2C_BEGIN();
-#if BOARD_HAS_NETWORK
-  Wire.setClock(400000);
+  #if BOARD_HAS_NETWORK
+    Wire.setClock(400000);
+  #endif
 #endif
 
   alarms.begin();
+#if BOARD_HAS_NETWORK && USE_NANO_LINK
+  // sensors.begin() is deliberately skipped: no local HX711/IMU/US here.
+#else
   sensors.begin();
+#endif
 
 #if BOARD_HAS_NETWORK
   history.begin();              // mount filesystem + start NTP
@@ -67,7 +100,19 @@ void setup() {
 }
 
 void loop() {
+#if BOARD_HAS_NETWORK && USE_NANO_LINK
+  // Take the newest frame, if the ISR buffered one.
+  if (linkReady) {
+    LinkPacket p;
+    noInterrupts();
+    memcpy(&p, (const void *)linkBuf, sizeof(LinkPacket));
+    linkReady = false;
+    interrupts();
+    sensors.applyLinkPacket(p);
+  }
+#else
   sensors.update();
+#endif
 
   const SensorTelemetry &t = sensors.getTelemetry();
 
@@ -78,7 +123,9 @@ void loop() {
 #endif
 
   if (alarms.getState().tareRequested) {
-    sensors.tareWeights();
+#if !(BOARD_HAS_NETWORK && USE_NANO_LINK)
+    sensors.tareWeights();      // no local scale in gateway mode
+#endif
     sensors.clearFallLatch();
   }
 
@@ -107,10 +154,15 @@ void loop() {
   if (millis() - lastLogMs >= 1000UL) {
     lastLogMs = millis();
 #if BOARD_HAS_NETWORK
-    Serial.printf("L:%.1fg R:%.1fg Tilt:%.1fd H:%.1fcm |a|:%.2fg Alm:%s\n",
+    Serial.printf("L:%.1fg R:%.1fg Tilt:%.1fd H:%.1fcm |a|:%.2fg Alm:%s",
                   t.weightLeftG, t.weightRightG, t.tiltDeg,
                   t.heightValid ? t.heightCm : -1.0f,
                   t.accelMagG, alarms.getCodeString());
+  #if USE_NANO_LINK
+    Serial.printf(" link:%s seq:%u", sensors.linkAlive() ? "UP" : "DOWN",
+                  (unsigned)sensors.linkSeq());
+  #endif
+    Serial.println();
 #else
     Serial.print(F("L:"));    Serial.print(t.weightLeftG, 1);
     Serial.print(F("g R:"));  Serial.print(t.weightRightG, 1);

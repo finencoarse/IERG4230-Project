@@ -191,7 +191,9 @@ void AlarmManager::renderOled(const SensorTelemetry &t, const char *ipAddr) {
   if (state.escalated) {
     display.println(F("! ESCALATED TO APP !"));
   } else if (state.active && !state.acknowledged) {
-    unsigned long rem = (ACK_ESCALATE_MS - (millis() - state.triggeredAtMs)) / 1000UL;
+    unsigned long elapsed = millis() - state.triggeredAtMs;
+    unsigned long rem = (elapsed < ACK_ESCALATE_MS)
+                        ? (ACK_ESCALATE_MS - elapsed) / 1000UL : 0UL;
     display.print(F("PRESS ACK ("));
     display.print(rem);
     display.println(F("s)"));

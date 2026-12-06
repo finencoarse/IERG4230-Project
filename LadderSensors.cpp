@@ -70,6 +70,40 @@ void LadderSensors::clearFallLatch() {
   inFreeFall = false;
 }
 
+// ---------------------------------------------------------------------
+//  Gateway mode: the Nano already filtered, compared and latched, so just
+//  mirror its decisions instead of recomputing them from absent hardware.
+//  The fall flag is OR-ed in because the Nano latches it until an ACK.
+// ---------------------------------------------------------------------
+bool LadderSensors::applyLinkPacket(const LinkPacket &p) {
+  if (p.magic != LINK_MAGIC || p.version != LINK_VERSION) return false;
+
+  data.weightLeftG  = (p.weightL < 0) ? 0.0f : (float)p.weightL;
+  data.weightRightG = (p.weightR < 0) ? 0.0f : (float)p.weightR;
+  data.weightTotalG = data.weightLeftG + data.weightRightG;
+
+  float diff = fabsf(data.weightLeftG - data.weightRightG);
+  data.weightImbalancePct = (data.weightTotalG >= WEIGHT_MIN_ACTIVE_G)
+                            ? (diff / data.weightTotalG) * 100.0f : 0.0f;
+  data.weightUnbalance = (p.flags & LINK_F_WT_UNBAL) != 0;
+  data.weightOverload  = (p.flags & LINK_F_OVERLOAD) != 0;
+
+  data.tiltDeg             = (float)p.tiltDeg10 / 10.0f;
+  data.heightTiltUnbalance = (p.flags & LINK_F_TILT_UNBAL) != 0;
+
+  data.heightValid = (p.flags & LINK_F_HEIGHT_OK) != 0;
+  data.heightCm    = (p.heightCm < 0) ? 0.0f : (float)p.heightCm;
+
+  data.accelMagG = (float)p.accelG100 / 100.0f;
+  data.imuOk     = (p.flags & LINK_F_IMU_OK) != 0;
+
+  if (p.flags & LINK_F_FALL) data.fallDetected = true;   // latched
+
+  lastLinkMs  = millis();
+  lastLinkSeq = p.seq;
+  return true;
+}
+
 void LadderSensors::update() {
   updateWeight();
   updateImuAndFall();

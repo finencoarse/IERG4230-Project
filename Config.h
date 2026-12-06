@@ -53,10 +53,22 @@
 // Ack button wiring: ESP board uses an external 10k pulldown, active HIGH
 #define BTN_ACTIVE_HIGH    1
 #define BTN_USE_PULLUP     0
-#define USE_OLED           1
+#define USE_OLED           0
+
+// 1 = this ESP8266 is the WiFi gateway only. It listens on the I2C bus as a
+//     slave (address ESP_I2C_ADDR), rebuilds the telemetry frame the Nano
+//     pushes, and never polls a sensor itself - the Nano keeps the single
+//     master role on that bus. SW66 must be ON.
+// 0 = the ESP reads the sensors on its own pins (single-board build).
+#define USE_NANO_LINK      1
 
 #else   // ---------------- Arduino Nano on the IERG4230 project board ----------
-// The board's sensor header only exposes NA0..NA3, NA6, NA7 and ND3..ND6.
+// The I/O header beside the Nano is 10 rows x 4 pins. Every row is
+//     [ DAT ] [ 5V ] [ GND ] [ 3V3 ]
+// and the DAT pin of the row is the Nano pin printed next to it:
+//     NA0 NA1 NA2 NA3 NA6 NA7 ND3 ND4 ND5 ND6
+// NA4/NA5 are A4/A5, i.e. the hardware I2C pins (SDA/SCL) brought out on the
+// white "I2C" 2510 connectors, and they reach the ESP8266 through SW66.
 // NA6/NA7 are ANALOG-INPUT-ONLY: fine for a DOUT input, never for an output.
 #define PIN_I2C_SDA        A4      // NA4 - fixed by the board (shared with ESP)
 #define PIN_I2C_SCL        A5      // NA5
@@ -72,7 +84,8 @@
 #endif
 #define PIN_US_ECHO        A3      // NA3 (HC-SR04 is 5V, Nano is 5V -> direct)
 #define PIN_BUZZER         3       // ND3 - also drives LED1 on the board
-#define PIN_LED_ALARM      3       // buzzer pin doubles as the visual alarm
+#define PIN_LED_ALARM      3       // same pin: Buzzer drops the LED mirror
+                                   // when both macros are equal (see Buzzer.cpp)
 #define PIN_ACK_BTN        2       // ND2 - on-board switch SW11, no wiring
 #define ACK_BTN_IS_ANALOG  0
 #define BTN_ACTIVE_HIGH    0       // the on-board switch pulls the pin to GND
@@ -104,8 +117,10 @@
 
 // ===================== NANO -> ESP LINK (I2C) =====================
 // The Nano is the I2C master and pushes a fixed 18-byte packet; the ESP8266
-// listens as a slave. SW66 on the project board must be ON (down position).
+// listens as a slave. SW66 on the project board must be ON (down position):
+// UP physically disconnects SDA/SCL between the two boards.
 #define ESP_I2C_ADDR       0x42
+#define NANO_LINK_TIMEOUT_MS 3000UL   // 6 missed 500 ms frames = link down
 
 // ===================== CALIBRATION & THRESHOLDS =====================
 // Weight (in grams for scale-model demo; adjust for full-size load cells)
