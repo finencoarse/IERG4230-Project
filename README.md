@@ -53,5 +53,6 @@ powershell -ExecutionPolicy Bypass -File sim\run_all.ps1   # host tests
 
 * accel #1 read 0.55–0.76 V on all three axes at boot → not contacting;
 * accel #2 Z (NA7) read 0.07 V → dead wire;
+* weight #1/2 still no input →code problem still not found;
 * HC-SR04 never returned an echo on ND3/ND4 → check TRIG/ECHO and 5 V;
 * buzzer sits on ND7, which is also switch SW12.
