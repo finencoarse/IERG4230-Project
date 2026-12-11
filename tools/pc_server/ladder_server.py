@@ -14,7 +14,7 @@ your browser.
 Serial line it expects (1 Hz, from SmartLadder.ino on the AVR build):
     L:12.3g R:45.6g Tilt:1.8d H:286.4cm |a|:1.01g Alm:OK link:0
 """
-import argparse, json, math, os, re, sqlite3, sys, threading, time, webbrowser
+import argparse, json, math, os, random, re, sqlite3, sys, threading, time, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DEBUG = False          # --debug: echo every serial line and whether it parsed
@@ -37,6 +37,10 @@ DASHBOARD_HTML = r"""
   .ok{background:#064e3b;color:#6ee7b7;}
   .warn{background:#78350f;color:#fcd34d;}
   .crit{background:#7f1d1d;color:#fecaca;}
+  .pill.floor{background:#132a45;color:#93c5fd;}
+  button.mini{padding:2px 8px;font-size:11px;line-height:1.2;border-radius:5px;
+    background:#0f172a;border:1px solid #24304a;color:#93c5fd;cursor:pointer;}
+  button.mini:hover{background:#1e293b;border-color:#38bdf8;}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px;}
   .card{background:#131c2e;border:1px solid #24304a;border-radius:10px;padding:12px;}
   .card.link{cursor:pointer;transition:.15s;}
@@ -49,7 +53,9 @@ DASHBOARD_HTML = r"""
   input{width:82px;padding:5px;border-radius:6px;border:1px solid #334155;background:#0b1220;color:#fff;text-align:right;}
   pre{font-family:Consolas,monospace;font-size:.78em;line-height:1.6;margin:0;color:#cbd5e1;max-height:240px;overflow:auto;white-space:pre;}
   .banner{padding:10px 12px;border-radius:8px;margin-bottom:10px;font-weight:700;display:none;font-size:.9em;}
-  canvas{width:100%;height:475px;background:#0a1020;border-radius:8px;border:1px solid #24304a;}
+  canvas{width:100%;background:#0a1020;border-radius:8px;border:1px solid #24304a;}
+  #map{height:475px;}
+  #elev{height:380px;}
   .hidden{display:none!important;}
   .fake{font-size:.74em;color:#64748b;}
 </style>
@@ -74,6 +80,16 @@ DASHBOARD_HTML = r"""
     <b>Fleet Map &amp; Fire Estimate</b>
     <div id="fireInfo" class="fake" style="margin:6px 0;">Fire Est: None | Spread: Normal</div>
     <canvas id="map" width="960" height="475"></canvas>
+    <div class="fake" style="margin:10px 0 4px;">Elevation - one dot per ladder at its floor, red band = fire floor range</div>
+    <canvas id="elev" width="960" height="380"></canvas>
+    <div class="fake" style="display:flex;gap:16px;flex-wrap:wrap;margin-top:8px;font-size:11.5px;line-height:1.7;">
+      <span><b style="color:#ef4444">&#9638;</b> red block = every ladder that reports gas hazard (floor min to max)</span>
+      <span><b style="color:#fca5a5">&#9679;</b> brightest red = most serious / estimated fire floor (smoke-weighted)</span>
+      <span><b style="color:#fecaca">SW &#8593;</b> = spread direction, horizontal bearing + up/down combined (the gradient leans that way)</span>
+      <span><b style="color:#fb923c">&#8661;</b> N floors = gap between lowest and highest hazard</span>
+      <span><b style="color:#ef4444">&#9679;</b> ladder in gas hazard</span>
+      <span><b style="color:#fbbf24">&#9679;</b> alerted (neighbour hazard) &nbsp; <b style="color:#38bdf8">&#9679;</b> normal</span>
+    </div>
   </div>
 
   <div class="card" style="margin-top:10px;">
@@ -82,6 +98,7 @@ DASHBOARD_HTML = r"""
     <button class="red" onclick="presetFire()">Simulate Fire</button>
     <button class="ghost" onclick="postCmd('/api/gas?s1=10&c1=420&s2=15&c2=430&s3=12&c3=410')">Reset Gas</button>
     <button class="ghost" onclick="postCmd('/api/peer_alert?clear=1')">Clear Peer Alert</button>
+    <div class="fake" style="margin:8px 0 0;">Floor arrows are on each ladder card (simulated barometer).</div>
   </div>
 </div>
 
@@ -148,11 +165,15 @@ async function loadFleet(){
   let d; try { d = await j('/api/status'); } catch(e) { return; }
 
   const rows = [{
-    id:d.id, real:true, code:d.alarm.code, total:d.weight.total_g,
+    id:d.id, real:true, floor:d.floor, reg:d.floor_registry,
+    pres:(d.baro ? d.baro.pressure_pa / 1000 : 0),
+    code:d.alarm.code, total:d.weight.total_g,
     tilt:d.height.tilt_deg, h:d.height.cm, extra:d.height.accel_g.toFixed(2)+' g'
   }];
   d.peers.forEach(p => rows.push({
-    id:p.id, real:false, code:p.status, total:p.total_g,
+    id:p.id, real:false, floor:p.floor, reg:p.floor_registry,
+    pres:(p.pressure_pa || 0) / 1000,
+    code:p.status, total:p.total_g,
     tilt:p.tilt_deg, h:p.height_cm, extra:p.smoke+' / '+p.co2+' ppm'
   }));
 
@@ -175,10 +196,16 @@ async function loadFleet(){
   const fleetHtml = rows.map(r =>
     '<div class="card link" onclick="goDetail(\'' + r.id + '\')">' +
       '<div class="top" style="margin:0 0 6px;"><b>' + r.id + '</b>' +
+        '<span class="pill floor">' + r.floor + 'F</span>' +
         '<span class="pill ' + pillClass(r.code) + '">' + r.code + '</span></div>' +
       '<div class="row"><span class="k">Total weight</span><span>' + r.total.toFixed(0) + ' g</span></div>' +
       '<div class="row"><span class="k">Tilt</span><span>' + r.tilt.toFixed(1) + '&deg;</span></div>' +
       '<div class="row"><span class="k">Height</span><span>' + (r.h > 0 ? r.h.toFixed(0) + ' cm' : '--') + '</span></div>' +
+      '<div class="row"><span class="k">Pressure</span><span>' + r.pres.toFixed(2) + ' kPa</span></div>' +
+      '<div class="row"><span class="k">Floor</span><span>' + r.floor + 'F ' +
+        '<button class="mini" title="move down one floor" onclick="event.stopPropagation();moveFloor(\'' + r.id + '\',-1)">&#9660;</button> ' +
+        '<button class="mini" title="move up one floor" onclick="event.stopPropagation();moveFloor(\'' + r.id + '\',1)">&#9650;</button>' +
+      '</span></div>' +
       '<div class="row"><span class="k">' + (r.real ? 'Accel' : 'Smoke / CO2') + '</span><span>' + r.extra + '</span></div>' +
       '<div class="fake" style="margin-top:6px;">' + (r.real ? 'REAL sensors' : 'SIMULATED - editable') + ' &rarr; view</div>' +
     '</div>').join('');
@@ -186,18 +213,22 @@ async function loadFleet(){
 
   $('fireInfo').textContent = d.fire.active
     ? 'Fire Src: (' + d.fire.lat.toFixed(5) + ', ' + d.fire.lng.toFixed(5) + ')'
-      + ' | Spread: ' + d.fire.spread
-      + ' | ' + d.fire.ladders + ' ladder(s), ' + (d.fire.smoke||0).toFixed(0) + ' ppm total'
-      + ' | conf ' + (d.fire.confidence||0).toFixed(2)
+      + ' | Dir ' + (d.fire.spread3d||'-')
+      + ' | Floor ' + (d.fire.floor||0).toFixed(1) + 'F (' + d.fire.floor_min + 'F-' + d.fire.floor_max + 'F)'
+      + ' | ' + d.fire.ladders + ' ladder(s), ' + (d.fire.smoke||0).toFixed(0) + ' ppm'
     : 'Fire Est: None | Spread: Normal';
   drawMap(d);
+  drawElev(d);
 }
 
 function drawMap(d){
   const cv = $('map'), ctx = cv.getContext('2d');
   ctx.clearRect(0, 0, cv.width, cv.height);
-  const nodes = [{id:d.id, lat:d.lat, lng:d.lng, color:d.alarm.active ? '#f87171' : '#34d399'}];
-  d.peers.forEach(p => nodes.push({id:p.id, lat:p.lat, lng:p.lng, color:p.alert ? '#fbbf24' : '#38bdf8'}));
+  const gasRed = '#ef4444';
+  const nodes = [{id:d.id, lat:d.lat, lng:d.lng,
+                  color:(d.alarm.active || d.gas.hazard) ? '#f87171' : '#34d399'}];
+  d.peers.forEach(p => nodes.push({id:p.id, lat:p.lat, lng:p.lng,
+                                   color:p.hazard ? gasRed : (p.alert ? '#fbbf24' : '#38bdf8')}));
 
   /* fit the view to whatever is on screen, with 18% padding, so the taller
      canvas is actually used instead of drawing a small cluster in the middle */
@@ -270,10 +301,153 @@ function drawMap(d){
     ctx.moveTo(f[0], f[1]-26); ctx.lineTo(f[0], f[1]+26);
     ctx.stroke();
     ctx.fillStyle = '#fca5a5'; ctx.font = '11px sans-serif';
-    ctx.fillText('SRC x' + d.fire.ladders + ' - ' + d.fire.spread, f[0]-34, f[1]-46);
+    ctx.fillText('SRC x' + d.fire.ladders + '  ' + (d.fire.spread3d || d.fire.spread), f[0]-40, f[1]-46);
     ctx.fillStyle = 'rgba(148,163,184,0.9)'; ctx.font = '10px sans-serif';
     ctx.fillText(path.length + ' track pts', f[0]-34, f[1]-34);
   }
+}
+
+
+/* ---------------- elevation view (the third dimension) ---------------- */
+function drawElev(d){
+  const cv = $('elev'), ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, cv.width, cv.height);
+
+  const nodes = [{id:d.id, lng:d.lng, floor:d.floor,
+                  color:(d.alarm.active || d.gas.hazard) ? '#f87171' : '#34d399'}];
+  d.peers.forEach(p => nodes.push({id:p.id, lng:p.lng, floor:p.floor,
+                                   color:p.hazard ? '#ef4444' : (p.alert ? '#fbbf24' : '#38bdf8')}));
+  const sorted = nodes.slice().sort((a,b) => a.lng - b.lng);
+  const fl = nodes.map(n => n.floor);
+  if (d.fire.active) fl.push(d.fire.floor, d.fire.floor_min, d.fire.floor_max);
+  const lo = Math.max(0, Math.floor(Math.min.apply(null, fl)) - 1);
+  const hi = Math.ceil(Math.max.apply(null, fl)) + 1;
+  const L = 92, R = cv.width - 170, T = 18, B = cv.height - 30;
+  const span = Math.max(1, hi - lo);
+  const yAt = f => B - ((f - lo) / span) * (B - T);
+  const xAt = id => {
+    const i = sorted.findIndex(n => n.id === id);
+    return L + 46 + (i * (R - L - 92)) / Math.max(1, (sorted.length - 1));
+  };
+
+  /* building shell */
+  ctx.fillStyle = 'rgba(30,41,59,0.45)';
+  ctx.fillRect(L, yAt(hi), R - L, B - yAt(hi));
+  ctx.strokeStyle = '#2c3b57'; ctx.lineWidth = 1;
+  ctx.strokeRect(L, yAt(hi), R - L, B - yAt(hi));
+
+  /* floor slabs */
+  ctx.font = '10px sans-serif';
+  for (let f = lo; f <= hi; f++){
+    const y = yAt(f);
+    ctx.strokeStyle = f === 0 ? '#3b4b6b' : 'rgba(44,59,87,0.9)';
+    ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(R, y); ctx.stroke();
+    ctx.fillStyle = '#64748b'; ctx.textAlign = 'right';
+    ctx.fillText(f + 'F', L - 10, y + 3);
+  }
+  ctx.textAlign = 'left';
+
+  /* ---- hazard block: one rectangle around EVERY affected ladder ---- */
+  let fx = null, fy = null;
+  if (d.fire.active){
+    const src = d.fire.sources || [];
+    let sw = 0, xs = 0;
+    src.forEach(s => { sw += s.smoke; xs += s.smoke * xAt(s.id); });
+    fx = sw > 0 ? xs / sw : (L + R) / 2;
+    fy = yAt(d.fire.floor);
+
+    const hx = src.map(s => xAt(s.id));
+    const x1 = Math.min.apply(null, hx) - 30, x2 = Math.max.apply(null, hx) + 30;
+    const y1 = yAt(d.fire.floor_max) - 8,  y2 = yAt(d.fire.floor_min) + 8;
+    const w = Math.max(20, x2 - x1), h = Math.max(14, y2 - y1);
+
+    ctx.save();
+    ctx.beginPath(); ctx.rect(x1, y1, w, h); ctx.clip();
+
+    /* intensity: brightest red at the estimated source, fading outwards */
+    const rad = Math.max(w, h) * 0.52;
+    const g = ctx.createRadialGradient(fx, fy, 3, fx, fy, rad);
+    g.addColorStop(0.00, 'rgba(248,113,113,0.92)');
+    g.addColorStop(0.22, 'rgba(239,68,68,0.62)');
+    g.addColorStop(0.50, 'rgba(185,28,28,0.34)');
+    g.addColorStop(0.78, 'rgba(127,29,29,0.16)');
+    g.addColorStop(1.00, 'rgba(127,29,29,0.05)');
+    ctx.fillStyle = g; ctx.fillRect(x1, y1, w, h);
+
+    /* direction wash: reddens the side the fire is heading to
+       (8-way bearing + up/down level combined into one vector) */
+    const B2V = {N:[0,-1], NE:[0.7,-0.7], E:[1,0], SE:[0.7,0.7],
+                 S:[0,1],  SW:[-0.7,0.7], W:[-1,0], NW:[-0.7,-0.7]};
+    let vx = 0, vy = 0;
+    const hv = B2V[d.fire.spread];
+    if (hv){ vx += hv[0]; vy += hv[1] * 0.6; }
+    if (d.fire.vert === 'UP')   vy -= 0.9;
+    if (d.fire.vert === 'DOWN') vy += 0.9;
+    const mag = Math.hypot(vx, vy);
+    if (mag > 0.01){
+      vx /= mag; vy /= mag;
+      const reach = Math.max(w, h) * 0.55;
+      const lg = ctx.createLinearGradient(fx - vx*reach, fy - vy*reach,
+                                          fx + vx*reach, fy + vy*reach);
+      lg.addColorStop(0.0, 'rgba(239,68,68,0.00)');
+      lg.addColorStop(0.6, 'rgba(239,68,68,0.10)');
+      lg.addColorStop(1.0, 'rgba(252,165,165,0.34)');
+      ctx.fillStyle = lg; ctx.fillRect(x1, y1, w, h);
+    }
+    ctx.restore();
+
+    /* outline of the affected block + what it covers */
+    ctx.save();
+    ctx.setLineDash([5,4]); ctx.strokeStyle = 'rgba(248,113,113,0.75)'; ctx.lineWidth = 1.5;
+    ctx.strokeRect(x1, y1, w, h);
+    ctx.restore();
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 11px sans-serif';
+    ctx.fillStyle = 'rgba(252,165,165,0.95)';
+    ctx.fillText('FIRE ' + d.fire.floor.toFixed(1) + 'F  ' + (d.fire.spread3d || d.fire.vert)
+                 + '   (' + d.fire.floor_min + 'F-' + d.fire.floor_max + 'F)',
+                 (x1 + x2) / 2, y1 - 7);
+    ctx.textAlign = 'left';
+  }
+
+  /* ladders: dot + id + floor */
+  nodes.forEach(n => {
+    const x = xAt(n.id), y = yAt(n.floor);
+    ctx.save();
+    ctx.setLineDash([2,4]); ctx.strokeStyle = 'rgba(148,163,184,0.20)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x, y + 9); ctx.lineTo(x, B); ctx.stroke();
+    ctx.restore();
+    ctx.fillStyle = n.color;
+    ctx.beginPath(); ctx.arc(x, y, 7, 0, 6.28); ctx.fill();
+    ctx.fillStyle = n.color; ctx.globalAlpha = 0.25;
+    ctx.beginPath(); ctx.arc(x, y, 13, 0, 6.28); ctx.fill(); ctx.globalAlpha = 1;
+    ctx.fillStyle = '#e2e8f0'; ctx.font = '11px sans-serif';
+    ctx.fillText(n.id, x + 16, y - 1);
+    ctx.fillStyle = '#94a3b8'; ctx.font = '10px sans-serif';
+    ctx.fillText(n.floor + 'F', x + 16, y + 12);
+  });
+
+  /* floor gap annotation on the right edge */
+  if (d.fire.active && d.fire.floor_max > d.fire.floor_min){
+    const yTop = yAt(d.fire.floor_max), yBot = yAt(d.fire.floor_min);
+    const xa = R + 22;
+    ctx.strokeStyle = 'rgba(248,113,113,0.85)'; ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(xa, yTop); ctx.lineTo(xa, yBot);
+    ctx.moveTo(xa - 5, yTop + 6); ctx.lineTo(xa, yTop); ctx.lineTo(xa + 5, yTop + 6);
+    ctx.moveTo(xa - 5, yBot - 6); ctx.lineTo(xa, yBot); ctx.lineTo(xa + 5, yBot - 6);
+    ctx.stroke();
+    ctx.fillStyle = '#fca5a5'; ctx.font = '11px sans-serif';
+    ctx.fillText((d.fire.floor_max - d.fire.floor_min) + ' floors', xa + 10, (yTop + yBot) / 2 + 4);
+  }
+
+  /* nothing is drawn at the hot spot itself: the caption above the block and
+     the gradient carry the meaning (no arrow, no crosshair) */
+}
+
+async function moveFloor(id, d){
+  await fetch('/api/floor?id=' + encodeURIComponent(id) + '&d=' + d, {method:'POST'});
+  poll();
 }
 
 async function presetFire(){
@@ -363,6 +537,7 @@ async function loadFake(){
       '<div class="card"><b>Editable Components</b>' +
         '<div class="row"><span class="k">Left load cell (g)</span><input id="f_wl" type="number" step="1" value="' + d.weight.left_g.toFixed(0) + '"></div>' +
         '<div class="row"><span class="k">Right load cell (g)</span><input id="f_wr" type="number" step="1" value="' + d.weight.right_g.toFixed(0) + '"></div>' +
+        '<div class="row"><span class="k">Floor</span><input id="f_floor" type="number" step="1" value="' + (d.floor || 1) + '"></div>' +
         '<div class="row"><span class="k">Tilt (deg)</span><input id="f_tilt" type="number" step="1" value="' + d.tilt_deg.toFixed(0) + '"></div>' +
         '<div class="row"><span class="k">Height (cm)</span><input id="f_h" type="number" step="1" value="' + d.height_cm.toFixed(0) + '"></div>' +
         '<div class="row"><span class="k">Smoke (ppm)</span><input id="f_s" type="number" step="10" value="' + d.gas.smoke.toFixed(0) + '"></div>' +
@@ -392,7 +567,8 @@ async function loadFake(){
 }
 
 async function applyFake(){
-  const q = 'wl=' + (+$('f_wl').value) + '&wr=' + (+$('f_wr').value) +
+  const q = 'floor=' + (+$('f_floor').value) +
+            '&wl=' + (+$('f_wl').value) + '&wr=' + (+$('f_wr').value) +
             '&tilt=' + (+$('f_tilt').value) + '&h=' + (+$('f_h').value) +
             '&s=' + (+$('f_s').value) + '&c=' + (+$('f_c').value);
   $('dLogMeta').textContent = 'applying...';
@@ -436,14 +612,77 @@ REAL = dict(wl=0.0, wr=0.0, tilt=0.0, h=-1.0, accel=0.0, code="OK",
             h_valid=False)
 REAL_LOG = []          # [{"ts":epoch,"up":ms,"c":code,"w":..,"tilt":..,"h":..,"fall":..}]
 PEERS = {
-    "LADDER-02": dict(id="LADDER-02", lat=22.4201, lng=114.2076, wl=120.0, wr=118.0,
+    "LADDER-02": dict(id="LADDER-02", lat=22.4201, lng=114.2076, floor=5, wl=120.0, wr=118.0,
                       tilt=2.0, h=180.0, s=15.0, c=430.0, alert=False,
                       log=[{"up": 1200, "c": "OK"}]),
-    "LADDER-03": dict(id="LADDER-03", lat=22.4191, lng=114.2082, wl=90.0, wr=95.0,
+    "LADDER-03": dict(id="LADDER-03", lat=22.4191, lng=114.2082, floor=9, wl=90.0, wr=95.0,
                       tilt=1.0, h=150.0, s=12.0, c=410.0, alert=False,
                       log=[{"up": 1300, "c": "OK"}]),
 }
 GAS1 = dict(smoke=10.0, co2=420.0)
+REAL_FLOOR = 2          # registry value (installation record)
+
+# ---------------------------------------------------------------------
+#  Floor estimation - simulated barometer
+#  A real build fits a BMP280: pressure drops ~12 Pa per metre, so one
+#  3.3 m storey is ~40 Pa. We synthesise that pressure from the ladder's
+#  simulated position, then recover the floor through the same formula the
+#  hardware path would use (44330 mbar formula + hysteresis). Swapping the
+#  simulation for a BMP280 is a one-line change in read_pressure().
+# ---------------------------------------------------------------------
+P0_PA = 101325.0            # sea-level reference
+PA_PER_M = 12.0             # pressure gradient at ~20 C
+FLOOR_M = 3.3               # storey height in metres
+FLOOR_HYST = 0.5            # floors of dead-band before the estimate moves
+FLOOR_CONFIRM = 2           # consecutive polls needed to accept a new floor
+FLOOR_SIM = {}              # lid -> {"pos": int, "est": float, "cand": int, "n": int}
+
+
+def floor_state(lid, start):
+    st = FLOOR_SIM.get(lid)
+    if st is None:
+        st = dict(pos=int(start), est=float(start), cand=None, n=0)
+        FLOOR_SIM[lid] = st
+    return st
+
+
+def read_pressure(floor_pos):
+    """Simulated BMP280 reading (Pa) for a ladder standing on `floor_pos`."""
+    return P0_PA - (floor_pos - 1) * FLOOR_M * PA_PER_M + random.uniform(-1.5, 1.5)
+
+
+def pressure_to_alt(p):
+    return 44330.0 * (1.0 - (p / P0_PA) ** (1.0 / 5.255))
+
+
+def estimate_floor(lid, floor_pos):
+    """pressure -> altitude -> floor, with a dead-band and N-poll confirmation."""
+    st = floor_state(lid, floor_pos)
+    st["pos"] = int(floor_pos)
+    p = read_pressure(st["pos"])
+    alt = pressure_to_alt(p)
+    raw = 1.0 + alt / FLOOR_M                     # continuous floor
+    cand = int(round(raw))
+    if abs(raw - st["est"]) >= FLOOR_HYST:
+        if cand == st["cand"]:
+            st["n"] += 1
+        else:
+            st["cand"], st["n"] = cand, 1
+        if st["n"] >= FLOOR_CONFIRM:
+            st["est"] = float(cand)
+            st["cand"], st["n"] = None, 0
+    else:
+        st["cand"], st["n"] = None, 0
+    return dict(floor_est=st["est"], floor_raw=round(raw, 2), pressure_pa=round(p, 1),
+                alt_m=round(alt, 2), floor_src="sim-baro")
+
+
+def current_floor(lid):
+    """What the fire maths uses: the estimate if we have one, else the registry."""
+    st = FLOOR_SIM.get(lid)
+    if st:
+        return st["est"]
+    return float(REAL_FLOOR if lid == "LADDER-01" else PEERS[lid]["floor"])
 LINE_RE = re.compile(
     r"L:(-?\d+(?:\.\d+)?)g R:(-?\d+(?:\.\d+)?)g Tilt:(-?\d+(?:\.\d+)?)d "
     r"H:(--|-?\d+(?:\.\d+)?)cm \|a\|:(\d+(?:\.\d+)?)g Alm:(\S[^|]*?) link:(\d+)")
@@ -461,6 +700,7 @@ def peer_status(p):
 
 
 PREV_FIRE = {"lat": None, "lng": None, "dir": None}
+PREV_FLOOR = {"f": None, "v": None}
 FIRE_PATH = []          # [{"ts":..,"lat":..,"lng":..}] - centroid track
 FIRE_PATH_MAX = 40      # ~1 minute of movement at a 1.5 s poll
 
@@ -471,25 +711,31 @@ def fire_estimate():
     Same maths as the firmware: hazard if smoke > 200 ppm or CO2 > 1200 ppm,
     centroid weighted by smoke, spread = bearing to the previous centroid.
     """
-    pts = [dict(id="LADDER-01", lat=22.4196, lng=114.2068,
+    pts = [dict(id="LADDER-01", lat=22.4196, lng=114.2068, f=current_floor("LADDER-01"),
                 s=GAS1["smoke"], c=GAS1["co2"])]
     for q in PEERS.values():
-        pts.append(dict(id=q["id"], lat=q["lat"], lng=q["lng"], s=q["s"], c=q["c"]))
+        pts.append(dict(id=q["id"], lat=q["lat"], lng=q["lng"], f=current_floor(q["id"]),
+                        s=q["s"], c=q["c"]))
 
     haz = [q for q in pts if q["s"] > 200 or q["c"] > 1200]
     if not haz:
         PREV_FIRE.update(lat=None, lng=None, dir=None)
+        PREV_FLOOR.update(f=None, v=None)
         FIRE_PATH.clear()
         return {"active": False, "lat": 0.0, "lng": 0.0, "spread": "None",
-                "ladders": 0, "confidence": 0.0, "smoke": 0.0, "sources": []}
+                    "ladders": 0, "confidence": 0.0, "smoke": 0.0, "sources": [],
+                    "floor": 0.0, "floor_min": 0, "floor_max": 0, "vert": "-",
+                "spread3d": "-"}
 
     sw = sum(q["s"] for q in haz)
     if sw > 0:
         lat = sum(q["s"] * q["lat"] for q in haz) / sw
         lng = sum(q["s"] * q["lng"] for q in haz) / sw
+        wf  = sum(q["s"] * q["f"] for q in haz) / sw
     else:
         lat = sum(q["lat"] for q in haz) / len(haz)
         lng = sum(q["lng"] for q in haz) / len(haz)
+        wf  = sum(q["f"] for q in haz) / len(haz)
 
     # The reference point only advances when the centroid really moves, so the
     # last known direction stays on screen instead of flipping to STEADY on the
@@ -513,9 +759,40 @@ def fire_estimate():
             del FIRE_PATH[:-FIRE_PATH_MAX]
 
     conf = round(min(1.0, len(haz) / 2.0) * min(1.0, sw / 400.0), 2)
-    return {"active": True, "lat": lat, "lng": lng, "spread": spread,
+
+    # ---- third dimension: which floor, and is the fire going up or down? ----
+    # same rule as the horizontal spread: the reference only advances when the
+    # fire really changes floor, so UP/DOWN stays on screen between polls
+    if PREV_FLOOR["f"] is None:
+        vert = "-"
+        PREV_FLOOR.update(f=wf, v=vert)
+    else:
+        dz = wf - PREV_FLOOR["f"]
+        if dz > 0.15:
+            vert = "UP";   PREV_FLOOR.update(f=wf, v=vert)
+        elif dz < -0.15:
+            vert = "DOWN"; PREV_FLOOR.update(f=wf, v=vert)
+        else:
+            vert = PREV_FLOOR["v"] or "LEVEL"
+
+    arrow = {"UP": "\u2191", "DOWN": "\u2193", "LEVEL": "\u2192"}.get(vert, "")
+    base = spread if spread not in ("NEW", "STEADY", "None") else ""
+    if base and arrow:
+        spread3d = base + " " + arrow
+    elif base:
+        spread3d = base
+    elif arrow:
+        spread3d = arrow + " " + vert
+    else:
+        spread3d = spread if spread not in ("None", "") else "-"
+
+    return {"active": True, "lat": lat, "lng": lng, "spread": spread, "spread3d": spread3d,
             "ladders": len(haz), "confidence": conf, "smoke": round(sw, 1),
-            "sources": [{"id": q["id"], "lat": q["lat"], "lng": q["lng"],
+            "floor": round(wf, 2),
+            "floor_min": min(q["f"] for q in haz),
+            "floor_max": max(q["f"] for q in haz),
+            "vert": vert,
+            "sources": [{"id": q["id"], "lat": q["lat"], "lng": q["lng"], "floor": q["f"],
                          "smoke": q["s"], "co2": q["c"]} for q in haz],
             "path": list(FIRE_PATH), "prev": prev}
 
@@ -612,7 +889,7 @@ DB_READONLY = dict(uri=True)
 DB_SCHEMA = """
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS ladders (
-  id TEXT PRIMARY KEY, name TEXT, lat REAL, lng REAL,
+  id TEXT PRIMARY KEY, name TEXT, lat REAL, lng REAL, floor INTEGER DEFAULT 1,
   rated_load_g INTEGER DEFAULT 150000, rated_du INTEGER DEFAULT 10000,
   commissioned_ts INTEGER, active INTEGER DEFAULT 1, notes TEXT);
 CREATE TABLE IF NOT EXISTS alarm_codes (
@@ -638,7 +915,8 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS samples (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ladder_id TEXT, ts INTEGER, weight_g REAL, tilt_deg REAL,
-  height_cm REAL, accel_g REAL, UNIQUE (ladder_id, ts));
+  height_cm REAL, accel_g REAL, pressure_pa REAL, alt_m REAL, floor_est REAL,
+  UNIQUE (ladder_id, ts));
 CREATE TABLE IF NOT EXISTS life (
   ladder_id TEXT PRIMARY KEY, first_ts INTEGER, last_ts INTEGER,
   service_min INTEGER DEFAULT 0, falls INTEGER DEFAULT 0, overloads INTEGER DEFAULT 0,
@@ -658,12 +936,12 @@ CREATE TABLE IF NOT EXISTS gas (
   UNIQUE (ladder_id, ts));
 CREATE TABLE IF NOT EXISTS fire_episodes (
   id INTEGER PRIMARY KEY AUTOINCREMENT, started_ts INTEGER, ended_ts INTEGER,
-  centroid_lat REAL, centroid_lng REAL, peak_smoke_ppm REAL,
-  ladders_involved INTEGER DEFAULT 0, spread_dir TEXT, spread_deg REAL,
+  centroid_lat REAL, centroid_lng REAL, centroid_floor REAL, peak_smoke_ppm REAL,
+  ladders_involved INTEGER DEFAULT 0, spread_dir TEXT, spread_deg REAL, spread_vert TEXT,
   confidence REAL, status TEXT DEFAULT 'active');
 CREATE TABLE IF NOT EXISTS fire_track (
   id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id INTEGER, ts INTEGER,
-  lat REAL, lng REAL, spread_dir TEXT, smoke_ppm REAL,
+  lat REAL, lng REAL, floor REAL, spread_dir TEXT, smoke_ppm REAL,
   UNIQUE (episode_id, ts));
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS idx_gas_ts ON gas(ts);
@@ -702,11 +980,24 @@ def db_init():
         return
     con = db_connect()
     con.executescript(DB_SCHEMA)
-    for lid, (lat, lng) in (("LADDER-01", (22.4196, 114.2068)),
-                            ("LADDER-02", (22.4201, 114.2076)),
-                            ("LADDER-03", (22.4191, 114.2082))):
-        con.execute("INSERT OR IGNORE INTO ladders (id,name,lat,lng) VALUES (?,?,?,?)",
-                    (lid, lid, lat, lng))
+    # migrate pre-3D databases in place
+    for tbl, col, decl in (("ladders", "floor", "INTEGER DEFAULT 1"),
+                           ("ladders", "floor_source", "TEXT"),
+                           ("fire_episodes", "centroid_floor", "REAL"),
+                           ("fire_episodes", "spread_vert", "TEXT"),
+                           ("fire_track", "floor", "REAL"),
+                           ("samples", "pressure_pa", "REAL"),
+                           ("samples", "alt_m", "REAL"),
+                           ("samples", "floor_est", "REAL")):
+        have = [r[1] for r in con.execute("PRAGMA table_info(%s)" % tbl)]
+        if col not in have:
+            con.execute("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, col, decl))
+    for lid, lat, lng, fl in (("LADDER-01", 22.4196, 114.2068, REAL_FLOOR),
+                              ("LADDER-02", 22.4201, 114.2076, 5),
+                              ("LADDER-03", 22.4191, 114.2082, 9)):
+        con.execute("INSERT OR IGNORE INTO ladders (id,name,lat,lng,floor,floor_source)"
+                    " VALUES (?,?,?,?,?,'config')", (lid, lid, lat, lng, fl))
+        con.execute("UPDATE ladders SET floor=? WHERE id=? AND (floor IS NULL OR floor=1)", (fl, lid))
     con.commit(); con.close()
     DB_SEEDED["done"] = True
 
@@ -734,10 +1025,13 @@ def db_persist(d):
             DB_LAST["sample"] = now
             w = d["weight"]
             h = d["height"]
-            con.execute("INSERT OR IGNORE INTO samples (ladder_id,ts,weight_g,tilt_deg,height_cm,accel_g)"
-                        " VALUES (?,?,?,?,?,?)",
+            b = d.get("baro") or {}
+            con.execute("INSERT OR IGNORE INTO samples (ladder_id,ts,weight_g,tilt_deg,"
+                        "height_cm,accel_g,pressure_pa,alt_m,floor_est)"
+                        " VALUES (?,?,?,?,?,?,?,?,?)",
                         (d["id"], int(now), w["total_g"], h["tilt_deg"],
-                         h["cm"] if h["valid"] else None, h["accel_g"]))
+                         h["cm"] if h["valid"] else None, h["accel_g"],
+                         b.get("pressure_pa"), b.get("alt_m"), d.get("floor")))
 
         if len(REAL_LOG) > DB_LAST["event_idx"]:
             for ev in REAL_LOG[DB_LAST["event_idx"]:]:
@@ -752,25 +1046,29 @@ def db_persist(d):
         if f["active"]:
             if OPEN_EPISODE["id"] is None:
                 cur = con.execute("INSERT INTO fire_episodes (started_ts,centroid_lat,"
-                                  "centroid_lng,peak_smoke_ppm,ladders_involved,spread_dir,"
-                                  "spread_deg,confidence,status) VALUES (?,?,?,?,?,?,?,?, 'active')",
-                                  (int(now), f["lat"], f["lng"], f["smoke"], f["ladders"],
-                                   f["spread"], 0.0, f["confidence"]))
+                                  "centroid_lng,centroid_floor,peak_smoke_ppm,ladders_involved,"
+                                  "spread_dir,spread_deg,spread_vert,confidence,status)"
+                                  " VALUES (?,?,?,?,?,?,?,?,?,?, 'active')",
+                                  (int(now), f["lat"], f["lng"], f["floor"], f["smoke"],
+                                   f["ladders"], f["spread"], 0.0, f["vert"], f["confidence"]))
                 OPEN_EPISODE["id"] = cur.lastrowid
                 OPEN_EPISODE["lat"], OPEN_EPISODE["lng"] = f["lat"], f["lng"]
-                con.execute("INSERT OR IGNORE INTO fire_track (episode_id,ts,lat,lng,spread_dir,smoke_ppm)"
-                            " VALUES (?,?,?,?,?,?)",
-                            (OPEN_EPISODE["id"], int(now), f["lat"], f["lng"], f["spread"], f["smoke"]))
+                con.execute("INSERT OR IGNORE INTO fire_track (episode_id,ts,lat,lng,floor,"
+                            "spread_dir,smoke_ppm) VALUES (?,?,?,?,?,?,?)",
+                            (OPEN_EPISODE["id"], int(now), f["lat"], f["lng"], f["floor"],
+                             f["spread"], f["smoke"]))
             else:
                 con.execute("UPDATE fire_episodes SET centroid_lat=?, centroid_lng=?,"
-                            " peak_smoke_ppm=MAX(peak_smoke_ppm,?), ladders_involved=?,"
-                            " spread_dir=?, confidence=? WHERE id=?",
-                            (f["lat"], f["lng"], f["smoke"], f["ladders"], f["spread"],
-                             f["confidence"], OPEN_EPISODE["id"]))
+                            " centroid_floor=?, peak_smoke_ppm=MAX(peak_smoke_ppm,?),"
+                            " ladders_involved=?, spread_dir=?, spread_vert=?, confidence=?"
+                            " WHERE id=?",
+                            (f["lat"], f["lng"], f["floor"], f["smoke"], f["ladders"],
+                             f["spread"], f["vert"], f["confidence"], OPEN_EPISODE["id"]))
                 if OPEN_EPISODE["lat"] is not None and f["prev"]:
-                    con.execute("INSERT OR IGNORE INTO fire_track (episode_id,ts,lat,lng,spread_dir,smoke_ppm)"
-                                " VALUES (?,?,?,?,?,?)",
-                                (OPEN_EPISODE["id"], int(now), f["lat"], f["lng"], f["spread"], f["smoke"]))
+                    con.execute("INSERT OR IGNORE INTO fire_track (episode_id,ts,lat,lng,floor,"
+                                "spread_dir,smoke_ppm) VALUES (?,?,?,?,?,?,?)",
+                                (OPEN_EPISODE["id"], int(now), f["lat"], f["lng"], f["floor"],
+                                 f["spread"], f["smoke"]))
                 OPEN_EPISODE["lat"], OPEN_EPISODE["lng"] = f["lat"], f["lng"]
         elif OPEN_EPISODE["id"] is not None:
             con.execute("UPDATE fire_episodes SET status='cleared', ended_ts=? WHERE id=?",
@@ -993,13 +1291,21 @@ class H(BaseHTTPRequestHandler):
             total = REAL["wl"] + REAL["wr"]
             diff = abs(REAL["wl"] - REAL["wr"])
             imb = (diff / total * 100.0) if total >= MINACT else 0.0
-            peers = [dict(id=p["id"], lat=p["lat"], lng=p["lng"], alert=p["alert"],
+            e1 = estimate_floor("LADDER-01", FLOOR_SIM.get("LADDER-01", {"pos": REAL_FLOOR})["pos"])
+            peers = [dict(id=p["id"], lat=p["lat"], lng=p["lng"],
+                          floor=estimate_floor(p["id"], FLOOR_SIM.get(p["id"], {"pos": p["floor"]})["pos"])["floor_est"],
+                          floor_registry=p["floor"],
+                          pressure_pa=estimate_floor(p["id"], FLOOR_SIM.get(p["id"], {"pos": p["floor"]})["pos"])["pressure_pa"],
+                          alert=p["alert"], hazard=(p["s"] > 200 or p["c"] > 1200),
                           status=peer_status(p), total_g=p["wl"] + p["wr"],
                           tilt_deg=p["tilt"], height_cm=p["h"], smoke=p["s"], co2=p["c"])
                      for p in PEERS.values()]
             alive = (time.time() - LAST_RX) < 5 if LAST_RX else False
             payload = {
                 "id": "LADDER-01", "lat": 22.4196, "lng": 114.2068,
+                "floor": e1["floor_est"], "floor_registry": REAL_FLOOR,
+                "baro": {"pressure_pa": e1["pressure_pa"], "alt_m": e1["alt_m"],
+                         "floor_raw": e1["floor_raw"], "src": e1["floor_src"]},
                 "weight": {"left_g": REAL["wl"], "right_g": REAL["wr"], "total_g": total,
                            "imb_pct": imb, "unbalance": REAL["w_unbal"],
                            "overload": REAL["overload"]},
@@ -1061,7 +1367,7 @@ class H(BaseHTTPRequestHandler):
                         if p["id"] == "LADDER-02" else \
                         p.update(wl=90.0, wr=95.0, tilt=1.0, h=150.0, s=12.0, c=410.0)
                 else:
-                    for k in ("wl", "wr", "tilt", "h", "s", "c"):
+                    for k in ("wl", "wr", "tilt", "h", "s", "c", "floor"):
                         if k in args:
                             p[k] = float(args[k])
                 new = peer_status(p)
@@ -1074,6 +1380,21 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, "application/json", json.dumps(peer_full(p)))
             else:
                 self._send(404, "application/json", '{"ok":false}')
+        elif u == "/api/floor":
+            lid = args.get("id", "")
+            if lid != "LADDER-01" and lid not in PEERS:
+                self._send(404, "application/json", '{"ok":false,"error":"unknown ladder"}')
+                return
+            cur = FLOOR_SIM.get(lid, {"pos": (REAL_FLOOR if lid == "LADDER-01"
+                                              else PEERS[lid]["floor"])})["pos"]
+            if "d" in args:
+                new = int(round(cur + float(args["d"])))
+            else:
+                new = int(float(args.get("floor", cur)))
+            new = max(1, min(60, new))
+            FLOOR_SIM[lid] = dict(pos=new, est=float(new), cand=None, n=0)
+            self._send(200, "application/json",
+                       json.dumps({"ok": True, "id": lid, "floor": new}))
         elif u == "/api/gas":
             if "s1" in args: GAS1["smoke"] = float(args["s1"])
             if "c1" in args: GAS1["co2"] = float(args["c1"])
@@ -1107,7 +1428,7 @@ def peer_full(p):
     imb = (diff / total * 100.0) if total >= MINACT else 0.0
     return {"id": p["id"], "lat": p["lat"], "lng": p["lng"],
             "weight": {"left_g": p["wl"], "right_g": p["wr"], "total_g": total, "imb_pct": imb},
-            "tilt_deg": p["tilt"], "height_cm": p["h"],
+            "tilt_deg": p["tilt"], "height_cm": p["h"], "floor": p["floor"],
             "gas": {"smoke": p["s"], "co2": p["c"],
                     "aqi": p["s"] * 0.5 + (p["c"] - 400) * 0.1},
             "status": peer_status(p), "alert": p["alert"], "log": p["log"][-16:]}
