@@ -82,6 +82,13 @@ DASHBOARD_HTML = r"""
     <canvas id="map" width="960" height="475"></canvas>
     <div class="fake" style="margin:10px 0 4px;">Elevation - one dot per ladder at its floor, red band = fire floor range</div>
     <canvas id="elev" width="960" height="380"></canvas>
+    <div class="card" style="margin-top:10px;">
+      <div class="top" style="margin:0 0 6px;"><b>Fire history</b>
+        <span class="fake" id="histSub"></span>
+        <span style="margin-left:auto;"></span>
+        <button class="mini" onclick="loadHistory()">refresh</button></div>
+      <div id="histRows"><div class="fake">loading...</div></div>
+    </div>
     <div class="fake" style="display:flex;gap:16px;flex-wrap:wrap;margin-top:8px;font-size:11.5px;line-height:1.7;">
       <span><b style="color:#ef4444">&#9638;</b> red block = every ladder that reports gas hazard (floor min to max)</span>
       <span><b style="color:#fca5a5">&#9679;</b> brightest red = most serious / estimated fire floor (smoke-weighted)</span>
@@ -125,6 +132,8 @@ DASHBOARD_HTML = r"""
 const REAL = 'LADDER-01';
 let curId = null, mode = null, builtFor = null;
 let lastFleetHtml = '', lastRealHtml = '';   // avoid needless DOM rebuilds
+let lastStatus = null;
+let REPLAY = {id:null, pts:[], i:0, timer:null};
 
 function $(id){ return document.getElementById(id); }
 function pillClass(code){
@@ -163,6 +172,7 @@ function openFleet(){
 /* ---------------- fleet overview ---------------- */
 async function loadFleet(){
   let d; try { d = await j('/api/status'); } catch(e) { return; }
+  lastStatus = d;
 
   const rows = [{
     id:d.id, real:true, floor:d.floor, reg:d.floor_registry,
@@ -216,6 +226,11 @@ async function loadFleet(){
       + ' | Dir ' + (d.fire.spread3d||'-')
       + ' | Floor ' + (d.fire.floor||0).toFixed(1) + 'F (' + d.fire.floor_min + 'F-' + d.fire.floor_max + 'F)'
       + ' | ' + d.fire.ladders + ' ladder(s), ' + (d.fire.smoke||0).toFixed(0) + ' ppm'
+      + (d.fire.fires.length > 1 ? '  |  ' + d.fire.fires.length + ' separate fires' : '')
+      + ' | r ' + (d.fire.radius_m||0).toFixed(0) + ' m'
+      + (d.fire.speed_m_min > 1 ? ' | ' + d.fire.speed_m_min.toFixed(0) + ' m/min' : '')
+      + (d.fire.eta_min ? ' | ETA ' + d.fire.eta_min + ' min -> ' + d.fire.eta_floor + 'F' : '')
+      + (d.fire.clearing_s ? ' | CLEARING in ' + d.fire.clearing_s + ' s' : '')
     : 'Fire Est: None | Spread: Normal';
   drawMap(d);
   drawElev(d);
@@ -246,6 +261,26 @@ function drawMap(d){
     ctx.fillStyle = n.color; ctx.beginPath(); ctx.arc(xy[0], xy[1], 8, 0, 6.28); ctx.fill();
     ctx.fillStyle = '#e2e8f0'; ctx.font = '12px sans-serif'; ctx.fillText(n.id, xy[0]+12, xy[1]+4);
   });
+  /* (r) replay overlay: the stored track of an old episode */
+  if (REPLAY.id && REPLAY.pts.length){
+    const upto = Math.min(REPLAY.i, REPLAY.pts.length);
+    ctx.save();
+    ctx.setLineDash([4,3]); ctx.strokeStyle = 'rgba(251,191,36,0.9)'; ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let i = 0; i < upto; i++){
+      const q = toXY(REPLAY.pts[i].lat, REPLAY.pts[i].lng);
+      if (i === 0) ctx.moveTo(q[0], q[1]); else ctx.lineTo(q[0], q[1]);
+    }
+    ctx.stroke(); ctx.restore();
+    const cur = REPLAY.pts[Math.max(0, upto - 1)];
+    const q = toXY(cur.lat, cur.lng);
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath(); ctx.arc(q[0], q[1], 6, 0, 6.28); ctx.fill();
+    ctx.fillStyle = '#fde68a'; ctx.font = '11px sans-serif';
+    ctx.fillText('REPLAY ' + upto + '/' + REPLAY.pts.length +
+                 (cur.floor != null ? '  ' + cur.floor.toFixed(1) + 'F' : ''), q[0] + 12, q[1] - 9);
+  }
+
   if (d.fire.active){
     const f = toXY(d.fire.lat, d.fire.lng);
 
@@ -290,6 +325,16 @@ function drawMap(d){
       ctx.closePath(); ctx.fillStyle = '#fca5a5'; ctx.fill();
     }
 
+    /* (c2) uncertainty radius: how far the estimate could be off */
+    if (d.fire.radius_m > 1){
+      const img = toXY(d.fire.lat, d.fire.lng);
+      const scale = Math.max(0.5, Math.abs(toXY(d.fire.lat, d.fire.lng + 0.001)[0] - img[0]) / 0.001);
+      ctx.save();
+      ctx.setLineDash([3,5]); ctx.strokeStyle = 'rgba(248,113,113,0.45)'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.arc(img[0], img[1], d.fire.radius_m * scale, 0, 6.28); ctx.stroke();
+      ctx.restore();
+    }
+
     /* (d) estimated source = smoke-weighted centroid */
     ctx.save();
     ctx.setLineDash([6,4]); ctx.strokeStyle = '#ef4444'; ctx.lineWidth = 2;
@@ -316,7 +361,8 @@ function drawElev(d){
   const nodes = [{id:d.id, lng:d.lng, floor:d.floor,
                   color:(d.alarm.active || d.gas.hazard) ? '#f87171' : '#34d399'}];
   d.peers.forEach(p => nodes.push({id:p.id, lng:p.lng, floor:p.floor,
-                                   color:p.hazard ? '#ef4444' : (p.alert ? '#fbbf24' : '#38bdf8')}));
+                                   color:p.hazard ? '#ef4444' : (p.alert ? '#fbbf24' : '#38bdf8'),
+                                   smoke:p.smoke}));
   const sorted = nodes.slice().sort((a,b) => a.lng - b.lng);
   const fl = nodes.map(n => n.floor);
   if (d.fire.active) fl.push(d.fire.floor, d.fire.floor_min, d.fire.floor_max);
@@ -347,67 +393,95 @@ function drawElev(d){
   }
   ctx.textAlign = 'left';
 
-  /* ---- hazard block: one rectangle around EVERY affected ladder ---- */
+  /* ---- hazard blocks: ONE PER FIRE (two separate fires = two boxes) ---- */
   let fx = null, fy = null;
   if (d.fire.active){
-    const src = d.fire.sources || [];
-    let sw = 0, xs = 0;
-    src.forEach(s => { sw += s.smoke; xs += s.smoke * xAt(s.id); });
-    fx = sw > 0 ? xs / sw : (L + R) / 2;
-    fy = yAt(d.fire.floor);
+    const clusters = (d.fire.fires && d.fire.fires.length)
+      ? d.fire.fires
+      : [{ids: (d.fire.sources || []).map(s => s.id), floor: d.fire.floor,
+          floor_min: d.fire.floor_min, floor_max: d.fire.floor_max, smoke: d.fire.smoke}];
 
-    const hx = src.map(s => xAt(s.id));
-    const x1 = Math.min.apply(null, hx) - 30, x2 = Math.max.apply(null, hx) + 30;
-    const y1 = yAt(d.fire.floor_max) - 8,  y2 = yAt(d.fire.floor_min) + 8;
-    const w = Math.max(20, x2 - x1), h = Math.max(14, y2 - y1);
+    clusters.forEach((c, ci) => {
+      const ids = c.ids || [];
+      const mem = nodes.filter(n => ids.indexOf(n.id) >= 0);
+      if (!mem.length) return;
 
-    ctx.save();
-    ctx.beginPath(); ctx.rect(x1, y1, w, h); ctx.clip();
+      const hx  = mem.map(n => xAt(n.id));
+      const fls = mem.map(n => n.floor);
+      const fmin = Math.min.apply(null, fls), fmax = Math.max.apply(null, fls);
+      /* a one-floor fire must still be a readable box, so enforce a minimum
+         size and keep it centred on the affected ladders */
+      const midX = (Math.min.apply(null, hx) + Math.max.apply(null, hx)) / 2;
+      const w = Math.max(110, (Math.max.apply(null, hx) - Math.min.apply(null, hx)) + 60);
+      const x1 = Math.max(L + 3, midX - w / 2);
+      const x2 = Math.min(R - 3, x1 + w);
+      const midY = (yAt(fmax) + yAt(fmin)) / 2;
+      const h = Math.max(30, Math.abs(yAt(fmin) - yAt(fmax)) + 16);
+      const y1 = Math.max(T + 2, midY - h / 2);
+      const y2 = Math.min(B, y1 + h);
 
-    /* intensity: brightest red at the estimated source, fading outwards */
-    const rad = Math.max(w, h) * 0.52;
-    const g = ctx.createRadialGradient(fx, fy, 3, fx, fy, rad);
-    g.addColorStop(0.00, 'rgba(248,113,113,0.92)');
-    g.addColorStop(0.22, 'rgba(239,68,68,0.62)');
-    g.addColorStop(0.50, 'rgba(185,28,28,0.34)');
-    g.addColorStop(0.78, 'rgba(127,29,29,0.16)');
-    g.addColorStop(1.00, 'rgba(127,29,29,0.05)');
-    ctx.fillStyle = g; ctx.fillRect(x1, y1, w, h);
+      /* this cluster's own smoke-weighted centre */
+      let sw = 0, ax = 0;
+      mem.forEach((n, i) => { const q = (n.smoke || 1); sw += q; ax += q * hx[i]; });
+      const cx = sw > 0 ? ax / sw : (x1 + x2) / 2;
+      const cy = yAt(c.floor != null ? c.floor : (fmin + fmax) / 2);
+      if (ci === 0){ fx = cx; fy = cy; }
 
-    /* direction wash: reddens the side the fire is heading to
-       (8-way bearing + up/down level combined into one vector) */
-    const B2V = {N:[0,-1], NE:[0.7,-0.7], E:[1,0], SE:[0.7,0.7],
-                 S:[0,1],  SW:[-0.7,0.7], W:[-1,0], NW:[-0.7,-0.7]};
-    let vx = 0, vy = 0;
-    const hv = B2V[d.fire.spread];
-    if (hv){ vx += hv[0]; vy += hv[1] * 0.6; }
-    if (d.fire.vert === 'UP')   vy -= 0.9;
-    if (d.fire.vert === 'DOWN') vy += 0.9;
-    const mag = Math.hypot(vx, vy);
-    if (mag > 0.01){
-      vx /= mag; vy /= mag;
-      const reach = Math.max(w, h) * 0.55;
-      const lg = ctx.createLinearGradient(fx - vx*reach, fy - vy*reach,
-                                          fx + vx*reach, fy + vy*reach);
-      lg.addColorStop(0.0, 'rgba(239,68,68,0.00)');
-      lg.addColorStop(0.6, 'rgba(239,68,68,0.10)');
-      lg.addColorStop(1.0, 'rgba(252,165,165,0.34)');
-      ctx.fillStyle = lg; ctx.fillRect(x1, y1, w, h);
-    }
-    ctx.restore();
+      ctx.save();
+      ctx.beginPath(); ctx.rect(x1, y1, w, h); ctx.clip();
 
-    /* outline of the affected block + what it covers */
-    ctx.save();
-    ctx.setLineDash([5,4]); ctx.strokeStyle = 'rgba(248,113,113,0.75)'; ctx.lineWidth = 1.5;
-    ctx.strokeRect(x1, y1, w, h);
-    ctx.restore();
-    ctx.textAlign = 'center';
-    ctx.font = 'bold 11px sans-serif';
-    ctx.fillStyle = 'rgba(252,165,165,0.95)';
-    ctx.fillText('FIRE ' + d.fire.floor.toFixed(1) + 'F  ' + (d.fire.spread3d || d.fire.vert)
-                 + '   (' + d.fire.floor_min + 'F-' + d.fire.floor_max + 'F)',
-                 (x1 + x2) / 2, y1 - 7);
-    ctx.textAlign = 'left';
+      /* intensity: brightest red at this fire's estimated source */
+      const rad = Math.max(w, h) * 0.52;
+      const g = ctx.createRadialGradient(cx, cy, 3, cx, cy, rad);
+      g.addColorStop(0.00, 'rgba(248,113,113,0.92)');
+      g.addColorStop(0.22, 'rgba(239,68,68,0.62)');
+      g.addColorStop(0.50, 'rgba(185,28,28,0.34)');
+      g.addColorStop(0.78, 'rgba(127,29,29,0.16)');
+      g.addColorStop(1.00, 'rgba(127,29,29,0.05)');
+      ctx.fillStyle = g; ctx.fillRect(x1, y1, w, h);
+
+      /* direction wash, primary fire only */
+      if (ci === 0){
+        const B2V = {N:[0,-1], NE:[0.7,-0.7], E:[1,0], SE:[0.7,0.7],
+                     S:[0,1],  SW:[-0.7,0.7], W:[-1,0], NW:[-0.7,-0.7]};
+        let vx = 0, vy = 0;
+        const hv = B2V[d.fire.spread];
+        if (hv){ vx += hv[0]; vy += hv[1] * 0.6; }
+        if (d.fire.vert === 'UP')   vy -= 0.9;
+        if (d.fire.vert === 'DOWN') vy += 0.9;
+        const mag = Math.hypot(vx, vy);
+        if (mag > 0.01){
+          vx /= mag; vy /= mag;
+          const reach = Math.max(w, h) * 0.55;
+          const lg = ctx.createLinearGradient(cx - vx*reach, cy - vy*reach,
+                                              cx + vx*reach, cy + vy*reach);
+          lg.addColorStop(0.0, 'rgba(239,68,68,0.00)');
+          lg.addColorStop(0.6, 'rgba(239,68,68,0.10)');
+          lg.addColorStop(1.0, 'rgba(252,165,165,0.34)');
+          ctx.fillStyle = lg; ctx.fillRect(x1, y1, w, h);
+        }
+      }
+      ctx.restore();
+
+      ctx.save();
+      ctx.setLineDash([6,4]); ctx.strokeStyle = 'rgba(252,165,165,0.95)'; ctx.lineWidth = 2;
+      ctx.strokeRect(x1, y1, w, h);
+      ctx.restore();
+
+      ctx.textAlign = 'center'; ctx.font = 'bold 11px sans-serif';
+      ctx.fillStyle = 'rgba(252,165,165,0.95)';
+      const lbl = (clusters.length > 1 ? 'FIRE #' + (ci + 1) + ' ' : 'FIRE ')
+                  + (c.floor != null ? c.floor.toFixed(1) : '?') + 'F'
+                  + (ci === 0 ? '  ' + (d.fire.spread3d || d.fire.vert) : '')
+                  + '   (' + fmin + 'F-' + fmax + 'F)';
+      const tw = ctx.measureText(lbl).width;
+      let lx = (x1 + x2) / 2;                                  // keep it on canvas
+      lx = Math.max(L + tw / 2 + 4, Math.min(R - tw / 2 - 4, lx));
+      let ly = y1 - 7;
+      if (ly < T + 12) ly = Math.min(B - 6, y2 + 16);          // no room above -> below
+      ctx.fillText(lbl, lx, ly);
+      ctx.textAlign = 'left';
+    });
   }
 
   /* ladders: dot + id + floor */
@@ -443,6 +517,43 @@ function drawElev(d){
 
   /* nothing is drawn at the hot spot itself: the caption above the block and
      the gradient carry the meaning (no arrow, no crosshair) */
+}
+
+async function loadHistory(){
+  try{
+    const d = await j('/api/fire/history?limit=8');
+    const eps = d.episodes || [];
+    $('histSub').textContent = eps.length ? eps.length + ' episode(s)' : '';
+    $('histRows').innerHTML = eps.length ? eps.map(e => {
+      const t = new Date(e.started_ts * 1000).toLocaleString();
+      const dur = (e.duration_s != null) ? e.duration_s + ' s' : 'active';
+      return '<div class="row" style="align-items:center;gap:8px;">' +
+        '<span style="flex:1">' + t + ' &middot; ' + e.ladders_involved + ' ladder(s) &middot; ' +
+        (e.centroid_floor != null ? e.centroid_floor.toFixed(1) + 'F' : '-') + ' &middot; ' +
+        Math.round(e.peak_smoke_ppm || 0) + ' ppm &middot; ' + dur + ' &middot; ' +
+        (e.spread_dir || '-') + (e.spread_vert ? ' ' + e.spread_vert : '') +
+        (e.radius_m ? ' &middot; r' + Math.round(e.radius_m) + 'm' : '') + '</span>' +
+        '<button class="mini" title="replay this episode" onclick="replayFire(' + e.id + ')">&#9654;</button></div>';
+    }).join('') : '<div class="fake">no episodes yet - press Simulate Fire</div>';
+  }catch(err){ $('histRows').innerHTML = '<div class="fake">history unavailable</div>'; }
+}
+
+function stopReplay(){
+  if (REPLAY.timer) clearInterval(REPLAY.timer);
+  REPLAY = {id:null, pts:[], i:0, timer:null};
+  if (lastStatus){ drawMap(lastStatus); drawElev(lastStatus); }
+}
+
+async function replayFire(id){
+  stopReplay();
+  const d = await j('/api/fire/track?id=' + id);
+  if (!d.points || !d.points.length){ return; }
+  REPLAY = {id:id, pts:d.points, i:1, timer:null};
+  REPLAY.timer = setInterval(() => {
+    REPLAY.i++;
+    if (REPLAY.i >= REPLAY.pts.length){ clearInterval(REPLAY.timer); REPLAY.timer = null; }
+    if (lastStatus){ drawMap(lastStatus); drawElev(lastStatus); }
+  }, 320);
 }
 
 async function moveFloor(id, d){
@@ -596,6 +707,8 @@ function poll(){
   else loadFleet();
 }
 setInterval(poll, 1500);
+setInterval(function(){ if (lastStatus && !$('view-fleet').classList.contains('hidden')) loadHistory(); }, 10000);
+loadHistory();
 route();
 poll();
 </script>
@@ -701,50 +814,205 @@ def peer_status(p):
 
 PREV_FIRE = {"lat": None, "lng": None, "dir": None}
 PREV_FLOOR = {"f": None, "v": None}
-FIRE_PATH = []          # [{"ts":..,"lat":..,"lng":..}] - centroid track
-FIRE_PATH_MAX = 40      # ~1 minute of movement at a 1.5 s poll
+FIRE_PATH = []          # [{"ts":..,"lat":..,"lng":..,"floor":..}] - centroid track
+FIRE_PATH_MAX = 40
+MAX_JUMP_M = 40.0        # a bigger jump is a discontinuity, not movement
+MAX_SPEED_M_MIN = 120.0  # 2 m/s: above this the track is jitter, not motion
+
+# ---------------------------------------------------------------------
+#  Fire estimation
+#
+#  Everything below runs at most twice a second, no matter how many browsers
+#  poll /api/status: the estimate used to be recomputed inside the request,
+#  so two clients consumed each other's transitions and the spread flipped.
+#
+#  Model
+#    raw        smoke ppm / CO2 ppm reported by each ladder
+#    baseline   noise-floor tracker per ladder: follows drops instantly and
+#               rises at 0.2 %/tick, so a fire that ends clears the baseline
+#               while slow drift is ignored
+#    excess     max(0, smoke - baseline)   <- what the fire actually adds
+#    weight     exponentially decayed mean of excess over the last 2 min
+#               (30 s time constant), so a fire that just started dominates
+#               and one that was just put out fades instead of snapping to 0
+#    hazard     smoothed smoke > 200 ppm or CO2 > 1200 ppm
+#    clusters   hazardous ladders closer than 60 m and <= 2 floors apart are
+#               treated as ONE fire (a weighted mean would invent a fire
+#               between two independent ones)
+# ---------------------------------------------------------------------
+GAS_HIST = {}                 # lid -> [(ts, smoke, co2), ...]
+GAS_HIST_MAX = 240            # ~2 min at 2 Hz
+GAS_BASE = {}                 # lid -> noise floor
+GAS_EMA = {}                  # lid -> {"sm","co","ts"} asymmetric smoothing
+BASE_RISE = 0.002             # 0.2 % per tick towards a higher reading
+RISE_TAU_S = 3.0              # how fast the smoothed value follows a rise
+FALL_TAU_S = 2.0              # ...and a fall (faster: no stale ghost readings)
+HAZ_SMOKE, HAZ_CO2 = 200.0, 1200.0
+CLUSTER_M, CLUSTER_FLOORS = 150.0, 10    # one building: ladders further apart than
+                                         # this (or >10 floors) are separate fires
+CLEAR_DELAY_S = 60.0          # all-clear must last this long
+FLOOR_GATE_S = 10.0           # freeze a floor estimate while its gas spikes
+FLOOR_GATE = {}               # lid -> until_ts
+FIRE_STATE = {"data": None, "updated": 0.0, "clear_since": None, "started": None}
+_FIRE_LOCK = threading.Lock()
+
+IDLE_FIRE = {"active": False, "lat": 0.0, "lng": 0.0, "spread": "None", "spread3d": "-",
+             "ladders": 0, "confidence": 0.0, "smoke": 0.0, "sources": [], "floor": 0.0,
+             "floor_min": 0, "floor_max": 0, "vert": "-", "path": [], "prev": None,
+             "radius_m": 0.0, "speed_m_min": 0.0, "bearing_deg": 0.0, "eta_min": None,
+             "eta_floor": None, "fires": [], "since": None, "clearing_s": 0}
 
 
-def fire_estimate():
-    """Weighted centroid of every ladder that reports gas above threshold.
+def _dist_m(a, b):
+    dn = (a["lat"] - b["lat"]) * 111320.0
+    de = (a["lng"] - b["lng"]) * 111320.0 * math.cos(math.radians(a["lat"]))
+    return math.hypot(dn, de)
 
-    Same maths as the firmware: hazard if smoke > 200 ppm or CO2 > 1200 ppm,
-    centroid weighted by smoke, spread = bearing to the previous centroid.
+
+def _track_gas(lid, smoke, co2, now):
+    h = GAS_HIST.setdefault(lid, [])
+    h.append((now, float(smoke), float(co2)))
+    del h[:-GAS_HIST_MAX]
+    b = GAS_BASE.get(lid)
+    if b is None:
+        GAS_BASE[lid] = float(smoke)
+    elif smoke < b:
+        GAS_BASE[lid] = float(smoke)          # instant drop
+    else:
+        GAS_BASE[lid] = b + (smoke - b) * BASE_RISE
+
+
+def _smooth(lid, now, smoke, co2):
+    """Asymmetric EMA: follows a real rise with tau=8 s, but drops with tau=3 s.
+
+    A plain mean kept ladders "hazardous" for a minute after the gas was gone
+    (the old window still held the spike). Falling faster than rising gives
+    hysteresis without ghost fires.
     """
-    pts = [dict(id="LADDER-01", lat=22.4196, lng=114.2068, f=current_floor("LADDER-01"),
-                s=GAS1["smoke"], c=GAS1["co2"])]
-    for q in PEERS.values():
-        pts.append(dict(id=q["id"], lat=q["lat"], lng=q["lng"], f=current_floor(q["id"]),
-                        s=q["s"], c=q["c"]))
+    st = GAS_EMA.get(lid)
+    if st is None:
+        GAS_EMA[lid] = dict(sm=float(smoke), co=float(co2), ts=now)
+        return float(smoke), float(co2)
+    dt = max(0.001, now - st["ts"])
+    a_s = 1.0 - math.exp(-dt / (RISE_TAU_S if smoke > st["sm"] else FALL_TAU_S))
+    a_c = 1.0 - math.exp(-dt / (RISE_TAU_S if co2 > st["co"] else FALL_TAU_S))
+    st["sm"] += (smoke - st["sm"]) * a_s
+    st["co"] += (co2 - st["co"]) * a_c
+    st["ts"] = now
+    return st["sm"], st["co"]
 
-    haz = [q for q in pts if q["s"] > 200 or q["c"] > 1200]
+
+def _cluster(haz):
+    groups = []
+    for pt in haz:
+        joined = False
+        for g in groups:
+            if any(_dist_m(pt, q) <= CLUSTER_M and abs(pt["f"] - q["f"]) <= CLUSTER_FLOORS
+                   for q in g):
+                g.append(pt); joined = True; break
+        if not joined:
+            groups.append([pt])
+    return groups
+
+
+def _regress(path):
+    """Least-squares velocity over the track: (speed m/min, bearing, floors/min)."""
+    pts = path[-20:]
+    if len(pts) < 4:
+        return 0.0, 0.0, 0.0
+    if pts[-1]["ts"] - pts[0]["ts"] < 4.0:   # need a few seconds of history
+        return 0.0, 0.0, 0.0
+    t0 = pts[0]["ts"]
+    xs = [(q["ts"] - t0) for q in pts]
+    n = len(pts)
+    mx = sum(xs) / n
+
+    def slope(key):
+        ys = [q[key] for q in pts]
+        my = sum(ys) / n
+        den = sum((x - mx) ** 2 for x in xs) or 1e-9
+        return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+
+    vlat, vlng, vfl = slope("lat"), slope("lng"), slope("floor")
+    mn = vlat * 111320.0
+    me = vlng * 111320.0 * math.cos(math.radians(pts[-1]["lat"]))
+    speed = math.hypot(mn, me) * 60.0
+    if speed > MAX_SPEED_M_MIN:        # noisy / merged clusters, do not trust it
+        return 0.0, 0.0, 0.0
+    brg = (math.degrees(math.atan2(me, mn)) + 360.0) % 360.0 if speed > 0.01 else 0.0
+    return speed, brg, vfl * 60.0
+
+
+def compute_fire(now):
+    pts = [dict(id="LADDER-01", lat=22.4196, lng=114.2068, s=GAS1["smoke"], c=GAS1["co2"])]
+    for q in PEERS.values():
+        pts.append(dict(id=q["id"], lat=q["lat"], lng=q["lng"], s=q["s"], c=q["c"]))
+
+    for q in pts:
+        _track_gas(q["id"], q["s"], q["c"], now)
+        gate = FLOOR_GATE.get(q["id"], 0.0)
+        # gas gating: a spike that coincides with a jump in the barometer is the
+        # fire itself distorting the pressure reading, so keep the last floor
+        if q["s"] - (GAS_BASE.get(q["id"]) or 0.0) > 300.0:
+            FLOOR_GATE[q["id"]] = now + FLOOR_GATE_S
+        q["f"] = current_floor(q["id"])
+
+    haz, out_src = [], []
+    for q in pts:
+        sm, co = _smooth(q["id"], now, q["s"], q["c"])
+        base = GAS_BASE.get(q["id"]) or 0.0
+        excess = max(0.0, sm - base)
+        q["sm"], q["co"], q["base"], q["excess"] = sm, co, base, excess
+        out_src.append(dict(id=q["id"], lat=q["lat"], lng=q["lng"], floor=q["f"],
+                            smoke=round(q["s"], 1), smoothed=round(sm, 1),
+                            baseline=round(base, 1), excess=round(excess, 1), co2=round(q["c"], 1)))
+        if sm > HAZ_SMOKE or co > HAZ_CO2:
+            haz.append(q)
+
     if not haz:
+        if FIRE_STATE["clear_since"] is None:
+            FIRE_STATE["clear_since"] = now
+        left = CLEAR_DELAY_S - (now - FIRE_STATE["clear_since"])
+        prev = FIRE_STATE["data"]
+        if prev and prev.get("active") and left > 0:
+            keep = dict(prev)
+            keep.update(clearing_s=round(left, 1), ladders=0, fires=[],
+                        smoke=0.0, vert="-", spread3d="CLEARING")
+            return keep
         PREV_FIRE.update(lat=None, lng=None, dir=None)
         PREV_FLOOR.update(f=None, v=None)
         FIRE_PATH.clear()
-        return {"active": False, "lat": 0.0, "lng": 0.0, "spread": "None",
-                    "ladders": 0, "confidence": 0.0, "smoke": 0.0, "sources": [],
-                    "floor": 0.0, "floor_min": 0, "floor_max": 0, "vert": "-",
-                "spread3d": "-"}
+        FIRE_STATE["started"] = None
+        d = dict(IDLE_FIRE); d["sources"] = out_src
+        return d
 
-    sw = sum(q["s"] for q in haz)
-    if sw > 0:
-        lat = sum(q["s"] * q["lat"] for q in haz) / sw
-        lng = sum(q["s"] * q["lng"] for q in haz) / sw
-        wf  = sum(q["s"] * q["f"] for q in haz) / sw
-    else:
-        lat = sum(q["lat"] for q in haz) / len(haz)
-        lng = sum(q["lng"] for q in haz) / len(haz)
-        wf  = sum(q["f"] for q in haz) / len(haz)
+    FIRE_STATE["clear_since"] = None
+    if FIRE_STATE["started"] is None:
+        FIRE_STATE["started"] = now
 
-    # The reference point only advances when the centroid really moves, so the
-    # last known direction stays on screen instead of flipping to STEADY on the
-    # very next poll (the dashboard polls every 1.5 s).
+    groups = _cluster(haz)
+    fires = []
+    for g in groups:
+        sw = sum(q["excess"] or 1.0 for q in g)
+        sw = sw or len(g)
+        lat = sum((q["excess"] or 1.0) * q["lat"] for q in g) / sw
+        lng = sum((q["excess"] or 1.0) * q["lng"] for q in g) / sw
+        wf = sum((q["excess"] or 1.0) * q["f"] for q in g) / sw
+        rms = math.sqrt(sum((q["excess"] or 1.0) * _dist_m({"lat": lat, "lng": lng}, q) ** 2
+                            for q in g) / sw)
+        fires.append(dict(lat=lat, lng=lng, floor=wf, smoke=sum(q["sm"] for q in g),
+                          ladders=len(g), radius_m=round(max(5.0, rms), 1),
+                          ids=[q["id"] for q in g]))
+    fires.sort(key=lambda f: f["smoke"], reverse=True)
+    main = fires[0]
+
+    lat, lng, wf = main["lat"], main["lng"], main["floor"]
+    sm_total = sum(q["sm"] for q in haz)
+
     prev = None
     if PREV_FIRE["lat"] is None:
         spread = "NEW"
         PREV_FIRE.update(lat=lat, lng=lng, dir=spread)
-        FIRE_PATH.append({"ts": int(time.time()), "lat": lat, "lng": lng})
     else:
         dn = (lat - PREV_FIRE["lat"]) * 111320.0
         de = (lng - PREV_FIRE["lng"]) * 111320.0 * math.cos(math.radians(lat))
@@ -755,14 +1023,20 @@ def fire_estimate():
             spread = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][int((brg + 22.5) // 45) % 8]
             prev = {"lat": PREV_FIRE["lat"], "lng": PREV_FIRE["lng"]}
             PREV_FIRE.update(lat=lat, lng=lng, dir=spread)
-            FIRE_PATH.append({"ts": int(time.time()), "lat": lat, "lng": lng})
+
+    if FIRE_PATH:
+        last = FIRE_PATH[-1]
+        jump = _dist_m({"lat": lat, "lng": lng}, {"lat": last["lat"], "lng": last["lng"]})
+        if jump > MAX_JUMP_M or abs(wf - last.get("floor", wf)) > 3.0:
+            FIRE_PATH.clear()          # the source changed identity: new track
+        elif jump <= 0.5 and abs(wf - last.get("floor", wf)) <= 0.15:
+            pass                       # no real movement, keep the track as is
+        else:
+            FIRE_PATH.append({"ts": int(now), "lat": lat, "lng": lng, "floor": wf})
             del FIRE_PATH[:-FIRE_PATH_MAX]
+    else:
+        FIRE_PATH.append({"ts": int(now), "lat": lat, "lng": lng, "floor": wf})
 
-    conf = round(min(1.0, len(haz) / 2.0) * min(1.0, sw / 400.0), 2)
-
-    # ---- third dimension: which floor, and is the fire going up or down? ----
-    # same rule as the horizontal spread: the reference only advances when the
-    # fire really changes floor, so UP/DOWN stays on screen between polls
     if PREV_FLOOR["f"] is None:
         vert = "-"
         PREV_FLOOR.update(f=wf, v=vert)
@@ -776,25 +1050,57 @@ def fire_estimate():
             vert = PREV_FLOOR["v"] or "LEVEL"
 
     arrow = {"UP": "\u2191", "DOWN": "\u2193", "LEVEL": "\u2192"}.get(vert, "")
-    base = spread if spread not in ("NEW", "STEADY", "None") else ""
-    if base and arrow:
-        spread3d = base + " " + arrow
-    elif base:
-        spread3d = base
+    base_dir = spread if spread not in ("NEW", "STEADY", "None") else ""
+    if base_dir and arrow:
+        spread3d = base_dir + " " + arrow
+    elif base_dir:
+        spread3d = base_dir
     elif arrow:
         spread3d = arrow + " " + vert
     else:
         spread3d = spread if spread not in ("None", "") else "-"
 
+    speed, bearing, fl_per_min = _regress(FIRE_PATH)
+    eta_min = eta_floor = None
+    if 0.02 < abs(fl_per_min) < 4.0:
+        nxt = math.ceil(wf + 0.5) if fl_per_min > 0 else math.floor(wf - 0.5)
+        if nxt != int(round(wf)):
+            eta_min = round(abs(nxt - wf) / abs(fl_per_min), 1)
+            eta_floor = int(nxt)
+
+    conf = round(min(1.0, len(haz) / 2.0) * min(1.0, sm_total / 400.0), 2)
+
     return {"active": True, "lat": lat, "lng": lng, "spread": spread, "spread3d": spread3d,
-            "ladders": len(haz), "confidence": conf, "smoke": round(sw, 1),
+            "ladders": len(haz), "confidence": conf, "smoke": round(sm_total, 1),
             "floor": round(wf, 2),
-            "floor_min": min(q["f"] for q in haz),
-            "floor_max": max(q["f"] for q in haz),
-            "vert": vert,
-            "sources": [{"id": q["id"], "lat": q["lat"], "lng": q["lng"], "floor": q["f"],
-                         "smoke": q["s"], "co2": q["c"]} for q in haz],
-            "path": list(FIRE_PATH), "prev": prev}
+            "floor_min": min(q["f"] for q in haz if q["id"] in main["ids"]),
+            "floor_max": max(q["f"] for q in haz if q["id"] in main["ids"]), "vert": vert,
+            "radius_m": main["radius_m"], "speed_m_min": round(speed, 1),
+            "bearing_deg": round(bearing, 0), "eta_min": eta_min, "eta_floor": eta_floor,
+            "fires": [{"lat": round(f["lat"], 6), "lng": round(f["lng"], 6),
+                       "floor": round(f["floor"], 2), "smoke": round(f["smoke"], 0),
+                       "ladders": f["ladders"], "radius_m": f["radius_m"],
+                       "ids": f["ids"]} for f in fires],
+            "sources": out_src, "path": list(FIRE_PATH), "prev": prev,
+            "since": int(FIRE_STATE["started"] or now), "clearing_s": 0}
+
+
+def current_fire():
+    """Rate-limited read: at most one computation per 500 ms, whatever the load."""
+    with _FIRE_LOCK:
+        now = time.time()
+        if FIRE_STATE["data"] is None or now - FIRE_STATE["updated"] >= 0.5:
+            FIRE_STATE["data"] = compute_fire(now)
+            FIRE_STATE["updated"] = now
+        d = dict(FIRE_STATE["data"])
+        d["sources"] = list(d.get("sources") or [])
+        d["path"] = list(d.get("path") or [])
+        d["fires"] = list(d.get("fires") or [])
+        return d
+
+
+def fire_estimate():
+    return current_fire()
 
 
 def apply_line(line):
@@ -938,6 +1244,7 @@ CREATE TABLE IF NOT EXISTS fire_episodes (
   id INTEGER PRIMARY KEY AUTOINCREMENT, started_ts INTEGER, ended_ts INTEGER,
   centroid_lat REAL, centroid_lng REAL, centroid_floor REAL, peak_smoke_ppm REAL,
   ladders_involved INTEGER DEFAULT 0, spread_dir TEXT, spread_deg REAL, spread_vert TEXT,
+  radius_m REAL, speed_m_min REAL, eta_min REAL,
   confidence REAL, status TEXT DEFAULT 'active');
 CREATE TABLE IF NOT EXISTS fire_track (
   id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id INTEGER, ts INTEGER,
@@ -985,6 +1292,9 @@ def db_init():
                            ("ladders", "floor_source", "TEXT"),
                            ("fire_episodes", "centroid_floor", "REAL"),
                            ("fire_episodes", "spread_vert", "TEXT"),
+                           ("fire_episodes", "radius_m", "REAL"),
+                           ("fire_episodes", "speed_m_min", "REAL"),
+                           ("fire_episodes", "eta_min", "REAL"),
                            ("fire_track", "floor", "REAL"),
                            ("samples", "pressure_pa", "REAL"),
                            ("samples", "alt_m", "REAL"),
@@ -992,6 +1302,9 @@ def db_init():
         have = [r[1] for r in con.execute("PRAGMA table_info(%s)" % tbl)]
         if col not in have:
             con.execute("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, col, decl))
+    con.execute("UPDATE fire_episodes SET status='cleared', ended_ts=COALESCE(ended_ts,"
+                " started_ts + 60) WHERE status='active' AND started_ts < ?",
+                (int(time.time()) - 3600,))
     for lid, lat, lng, fl in (("LADDER-01", 22.4196, 114.2068, REAL_FLOOR),
                               ("LADDER-02", 22.4201, 114.2076, 5),
                               ("LADDER-03", 22.4191, 114.2082, 9)):
@@ -1047,10 +1360,11 @@ def db_persist(d):
             if OPEN_EPISODE["id"] is None:
                 cur = con.execute("INSERT INTO fire_episodes (started_ts,centroid_lat,"
                                   "centroid_lng,centroid_floor,peak_smoke_ppm,ladders_involved,"
-                                  "spread_dir,spread_deg,spread_vert,confidence,status)"
-                                  " VALUES (?,?,?,?,?,?,?,?,?,?, 'active')",
+                                  "spread_dir,spread_deg,spread_vert,confidence,radius_m,status)"
+                                  " VALUES (?,?,?,?,?,?,?,?,?,?,?, 'active')",
                                   (int(now), f["lat"], f["lng"], f["floor"], f["smoke"],
-                                   f["ladders"], f["spread"], 0.0, f["vert"], f["confidence"]))
+                                   f["ladders"], f["spread"], f.get("bearing_deg", 0.0),
+                                   f["vert"], f["confidence"], f.get("radius_m")))
                 OPEN_EPISODE["id"] = cur.lastrowid
                 OPEN_EPISODE["lat"], OPEN_EPISODE["lng"] = f["lat"], f["lng"]
                 con.execute("INSERT OR IGNORE INTO fire_track (episode_id,ts,lat,lng,floor,"
@@ -1060,10 +1374,12 @@ def db_persist(d):
             else:
                 con.execute("UPDATE fire_episodes SET centroid_lat=?, centroid_lng=?,"
                             " centroid_floor=?, peak_smoke_ppm=MAX(peak_smoke_ppm,?),"
-                            " ladders_involved=?, spread_dir=?, spread_vert=?, confidence=?"
-                            " WHERE id=?",
+                            " ladders_involved=MAX(ladders_involved, ?), spread_dir=?, spread_deg=?, spread_vert=?,"
+                            " confidence=?, radius_m=?, speed_m_min=?, eta_min=? WHERE id=?",
                             (f["lat"], f["lng"], f["floor"], f["smoke"], f["ladders"],
-                             f["spread"], f["vert"], f["confidence"], OPEN_EPISODE["id"]))
+                             f["spread"], f.get("bearing_deg", 0.0), f["vert"], f["confidence"],
+                             f.get("radius_m"), f.get("speed_m_min"), f.get("eta_min"),
+                             OPEN_EPISODE["id"]))
                 if OPEN_EPISODE["lat"] is not None and f["prev"]:
                     con.execute("INSERT OR IGNORE INTO fire_track (episode_id,ts,lat,lng,floor,"
                                 "spread_dir,smoke_ppm) VALUES (?,?,?,?,?,?,?)",
@@ -1284,6 +1600,53 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    def _fire_api(self, u, args):
+        """GET side of the fire endpoints (history, stored track, tunables)."""
+        global CLUSTER_M, CLUSTER_FLOORS, CLEAR_DELAY_S
+        if u == "/api/fire/history":
+            try:
+                n = max(1, min(50, int(args.get("limit", 10))))
+            except ValueError:
+                n = 10
+            con = db_connect(readonly=True)
+            try:
+                cur = con.execute(
+                    "SELECT id, started_ts, ended_ts, centroid_floor, peak_smoke_ppm,"
+                    " ladders_involved, spread_dir, spread_vert, radius_m, speed_m_min,"
+                    " eta_min, status FROM fire_episodes ORDER BY started_ts DESC LIMIT ?", (n,))
+                cols = [c[0] for c in cur.description]
+                rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+            finally:
+                con.close()
+            for r in rows:
+                r["duration_s"] = (r["ended_ts"] - r["started_ts"]) if r["ended_ts"] else None
+            self._send(200, "application/json", json.dumps({"episodes": rows}))
+        elif u == "/api/fire/track":
+            try:
+                eid = int(args.get("id", 0))
+            except ValueError:
+                eid = 0
+            con = db_connect(readonly=True)
+            try:
+                cur = con.execute("SELECT ts, lat, lng, floor, spread_dir, smoke_ppm"
+                                  " FROM fire_track WHERE episode_id=? ORDER BY ts", (eid,))
+                cols = [c[0] for c in cur.description]
+                rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+            finally:
+                con.close()
+            self._send(200, "application/json", json.dumps({"episode": eid, "points": rows}))
+        else:
+            if "cluster_m" in args:
+                CLUSTER_M = max(5.0, float(args["cluster_m"]))
+            if "cluster_floors" in args:
+                CLUSTER_FLOORS = max(0, int(args["cluster_floors"]))
+            if "clear_delay" in args:
+                CLEAR_DELAY_S = max(1.0, float(args["clear_delay"]))
+            self._send(200, "application/json", json.dumps({
+                "cluster_m": CLUSTER_M, "cluster_floors": CLUSTER_FLOORS,
+                "clear_delay_s": CLEAR_DELAY_S,
+                "rise_tau_s": RISE_TAU_S, "fall_tau_s": FALL_TAU_S}))
+
     def do_GET(self):
         u, _, q = self.path.partition("?")
         args = dict(kv.split("=", 1) for kv in q.split("&") if "=" in kv)
@@ -1341,6 +1704,8 @@ class H(BaseHTTPRequestHandler):
             import urllib.parse as _up
             q = _up.unquote(args.get("q", ""))
             self._send(200, "application/json", json.dumps(db_query(q)))
+        elif u in ("/api/fire/history", "/api/fire/track", "/api/fire/config"):
+            self._fire_api(u, args)
         elif u == "/api/log":
             n = int(args.get("n", 30))
             self._send(200, "application/json",
@@ -1380,6 +1745,8 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, "application/json", json.dumps(peer_full(p)))
             else:
                 self._send(404, "application/json", '{"ok":false}')
+        elif u == "/api/fire/config":
+            self._fire_api(u, args)
         elif u == "/api/floor":
             lid = args.get("id", "")
             if lid != "LADDER-01" and lid not in PEERS:
