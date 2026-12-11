@@ -47,7 +47,7 @@ static const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
     <h2>Smart Ladder Fleet</h2>
     <span id="fleetPill" class="pill ok">OK</span>
     <span class="fake" id="fleetSub"></span>
-    <span class="fake" style="margin-left:auto;">web v2 &middot; 03-Dec-2024</span>
+    <span class="fake" style="margin-left:auto;">web v3 &middot; 11-Dec-2026</span>
   </div>
   <div id="banner" class="banner"></div>
   <div class="grid" id="fleetCards"></div>
@@ -73,7 +73,7 @@ static const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
     <button class="ghost" style="margin:0;" onclick="goFleet()">&larr; Fleet</button>
     <h2 id="dTitle">LADDER</h2>
     <span id="dPill" class="pill ok">OK</span>
-    <span class="fake" style="margin-left:auto;">web v2 &middot; 03-Dec-2024</span>
+    <span class="fake" style="margin-left:auto;">web v3 &middot; 11-Dec-2026</span>
   </div>
   <div class="fake" id="dKind" style="margin-bottom:8px;"></div>
   <div id="dActions"></div>

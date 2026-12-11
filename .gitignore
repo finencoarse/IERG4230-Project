@@ -6,3 +6,6 @@ tools/.build*/
 .build*/
 __pycache__/
 *.pyc
+*.db
+*.db-wal
+*.db-shm

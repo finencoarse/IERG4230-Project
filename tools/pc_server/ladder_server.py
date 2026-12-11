@@ -14,7 +14,7 @@ your browser.
 Serial line it expects (1 Hz, from SmartLadder.ino on the AVR build):
     L:12.3g R:45.6g Tilt:1.8d H:286.4cm |a|:1.01g Alm:OK link:0
 """
-import argparse, json, math, re, sys, threading, time, webbrowser
+import argparse, json, math, os, re, sqlite3, sys, threading, time, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DEBUG = False          # --debug: echo every serial line and whether it parsed
@@ -49,7 +49,7 @@ DASHBOARD_HTML = r"""
   input{width:82px;padding:5px;border-radius:6px;border:1px solid #334155;background:#0b1220;color:#fff;text-align:right;}
   pre{font-family:Consolas,monospace;font-size:.78em;line-height:1.6;margin:0;color:#cbd5e1;max-height:240px;overflow:auto;white-space:pre;}
   .banner{padding:10px 12px;border-radius:8px;margin-bottom:10px;font-weight:700;display:none;font-size:.9em;}
-  canvas{width:100%;height:190px;background:#0a1020;border-radius:8px;border:1px solid #24304a;}
+  canvas{width:100%;height:475px;background:#0a1020;border-radius:8px;border:1px solid #24304a;}
   .hidden{display:none!important;}
   .fake{font-size:.74em;color:#64748b;}
 </style>
@@ -62,7 +62,10 @@ DASHBOARD_HTML = r"""
     <h2>Smart Ladder Fleet</h2>
     <span id="fleetPill" class="pill ok">OK</span>
     <span class="fake" id="fleetSub"></span>
-    <span class="fake" style="margin-left:auto;">web v2 &middot; 03-Dec-2024</span>
+    <span style="margin-left:auto;display:flex;gap:8px;align-items:center;">
+      <a href="/db" style="color:#7dd3fc;text-decoration:none;font-size:12px;border:1px solid #24304a;padding:3px 8px;border-radius:6px;">DB &rarr;</a>
+      <span class="fake">web v3 &middot; 11-Dec-2026</span>
+    </span>
   </div>
   <div id="banner" class="banner"></div>
   <div class="grid" id="fleetCards"></div>
@@ -70,7 +73,7 @@ DASHBOARD_HTML = r"""
   <div class="card" style="margin-top:10px;">
     <b>Fleet Map &amp; Fire Estimate</b>
     <div id="fireInfo" class="fake" style="margin:6px 0;">Fire Est: None | Spread: Normal</div>
-    <canvas id="map" width="640" height="190"></canvas>
+    <canvas id="map" width="960" height="475"></canvas>
   </div>
 
   <div class="card" style="margin-top:10px;">
@@ -88,7 +91,7 @@ DASHBOARD_HTML = r"""
     <button class="ghost" style="margin:0;" onclick="goFleet()">&larr; Fleet</button>
     <h2 id="dTitle">LADDER</h2>
     <span id="dPill" class="pill ok">OK</span>
-    <span class="fake" style="margin-left:auto;">web v2 &middot; 03-Dec-2024</span>
+    <span class="fake" style="margin-left:auto;">web v3 &middot; 11-Dec-2026</span>
   </div>
   <div class="fake" id="dKind" style="margin-bottom:8px;"></div>
   <div id="dActions"></div>
@@ -182,7 +185,10 @@ async function loadFleet(){
   if (fleetHtml !== lastFleetHtml){ $('fleetCards').innerHTML = fleetHtml; lastFleetHtml = fleetHtml; }
 
   $('fireInfo').textContent = d.fire.active
-    ? 'Fire Est: (' + d.fire.lat.toFixed(5) + ', ' + d.fire.lng.toFixed(5) + ') | Spread: ' + d.fire.spread
+    ? 'Fire Src: (' + d.fire.lat.toFixed(5) + ', ' + d.fire.lng.toFixed(5) + ')'
+      + ' | Spread: ' + d.fire.spread
+      + ' | ' + d.fire.ladders + ' ladder(s), ' + (d.fire.smoke||0).toFixed(0) + ' ppm total'
+      + ' | conf ' + (d.fire.confidence||0).toFixed(2)
     : 'Fire Est: None | Spread: Normal';
   drawMap(d);
 }
@@ -190,9 +196,20 @@ async function loadFleet(){
 function drawMap(d){
   const cv = $('map'), ctx = cv.getContext('2d');
   ctx.clearRect(0, 0, cv.width, cv.height);
-  const toXY = (lat,lng) => [((lng-114.2055)/0.0035)*cv.width, cv.height-((lat-22.4188)/0.0020)*cv.height];
   const nodes = [{id:d.id, lat:d.lat, lng:d.lng, color:d.alarm.active ? '#f87171' : '#34d399'}];
   d.peers.forEach(p => nodes.push({id:p.id, lat:p.lat, lng:p.lng, color:p.alert ? '#fbbf24' : '#38bdf8'}));
+
+  /* fit the view to whatever is on screen, with 18% padding, so the taller
+     canvas is actually used instead of drawing a small cluster in the middle */
+  const pt = nodes.map(n => [n.lat, n.lng]);
+  if (d.fire.active) pt.push([d.fire.lat, d.fire.lng]);
+  (d.fire.path||[]).forEach(q => pt.push([q.lat, q.lng]));
+  let laMin = Math.min.apply(null, pt.map(q => q[0])), laMax = Math.max.apply(null, pt.map(q => q[0]));
+  let lnMin = Math.min.apply(null, pt.map(q => q[1])), lnMax = Math.max.apply(null, pt.map(q => q[1]));
+  const laPad = Math.max((laMax-laMin)*0.18, 0.00020), lnPad = Math.max((lnMax-lnMin)*0.18, 0.00020);
+  laMin -= laPad; laMax += laPad; lnMin -= lnPad; lnMax += lnPad;
+  const toXY = (lat,lng) => [((lng-lnMin)/(lnMax-lnMin))*cv.width,
+                             cv.height-((lat-laMin)/(laMax-laMin))*cv.height];
   nodes.forEach(n => {
     const xy = toXY(n.lat, n.lng);
     ctx.fillStyle = n.color; ctx.beginPath(); ctx.arc(xy[0], xy[1], 8, 0, 6.28); ctx.fill();
@@ -200,9 +217,62 @@ function drawMap(d){
   });
   if (d.fire.active){
     const f = toXY(d.fire.lat, d.fire.lng);
-    ctx.strokeStyle = '#ef4444'; ctx.lineWidth = 3;
-    ctx.beginPath(); ctx.arc(f[0], f[1], 14, 0, 6.28); ctx.stroke();
-    ctx.fillStyle = '#fca5a5'; ctx.fillText('FIRE (' + d.fire.spread + ')', f[0]+16, f[1]-6);
+
+    /* (a) centroid track - older segments fade out */
+    const path = d.fire.path || [];
+    for (let i = 1; i < path.length; i++){
+      const a = toXY(path[i-1].lat, path[i-1].lng);
+      const c2 = toXY(path[i].lat, path[i].lng);
+      ctx.strokeStyle = 'rgba(248,113,113,' + (0.15 + 0.65 * i / path.length).toFixed(2) + ')';
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(c2[0], c2[1]); ctx.stroke();
+    }
+
+    /* (b) one ring PER hazardous ladder, radius grows with ppm */
+    (d.fire.sources||[]).forEach(s => {
+      const q = toXY(s.lat, s.lng);
+      const r = Math.min(34, 14 + s.smoke / 60);
+      ctx.save();
+      ctx.setLineDash([5,3]); ctx.strokeStyle = 'rgba(248,113,113,0.9)'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(q[0], q[1], r, 0, 6.28); ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = 'rgba(252,165,165,0.95)'; ctx.font = '11px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(Math.round(s.smoke) + 'ppm', q[0], q[1] + r + 14);
+      ctx.textAlign = 'left';
+      ctx.save();
+      ctx.setLineDash([2,4]); ctx.strokeStyle = 'rgba(239,68,68,0.40)'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(q[0], q[1]); ctx.lineTo(f[0], f[1]); ctx.stroke();
+      ctx.restore();
+    });
+
+    /* (c) arrow for the last movement, so 'SW' is self-evident */
+    if (d.fire.prev){
+      const a = toXY(d.fire.prev.lat, d.fire.prev.lng);
+      const ang = Math.atan2(f[1]-a[1], f[0]-a[0]);
+      ctx.strokeStyle = '#fca5a5'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(f[0], f[1]); ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(f[0], f[1]);
+      ctx.lineTo(f[0]-13*Math.cos(ang-0.4), f[1]-13*Math.sin(ang-0.4));
+      ctx.lineTo(f[0]-13*Math.cos(ang+0.4), f[1]-13*Math.sin(ang+0.4));
+      ctx.closePath(); ctx.fillStyle = '#fca5a5'; ctx.fill();
+    }
+
+    /* (d) estimated source = smoke-weighted centroid */
+    ctx.save();
+    ctx.setLineDash([6,4]); ctx.strokeStyle = '#ef4444'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(f[0], f[1], 18, 0, 6.28); ctx.stroke();
+    ctx.restore();
+    ctx.strokeStyle = '#ef4444'; ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(f[0]-26, f[1]); ctx.lineTo(f[0]+26, f[1]);
+    ctx.moveTo(f[0], f[1]-26); ctx.lineTo(f[0], f[1]+26);
+    ctx.stroke();
+    ctx.fillStyle = '#fca5a5'; ctx.font = '11px sans-serif';
+    ctx.fillText('SRC x' + d.fire.ladders + ' - ' + d.fire.spread, f[0]-34, f[1]-46);
+    ctx.fillStyle = 'rgba(148,163,184,0.9)'; ctx.font = '10px sans-serif';
+    ctx.fillText(path.length + ' track pts', f[0]-34, f[1]-34);
   }
 }
 
@@ -390,6 +460,66 @@ def peer_status(p):
     return "OK"
 
 
+PREV_FIRE = {"lat": None, "lng": None, "dir": None}
+FIRE_PATH = []          # [{"ts":..,"lat":..,"lng":..}] - centroid track
+FIRE_PATH_MAX = 40      # ~1 minute of movement at a 1.5 s poll
+
+
+def fire_estimate():
+    """Weighted centroid of every ladder that reports gas above threshold.
+
+    Same maths as the firmware: hazard if smoke > 200 ppm or CO2 > 1200 ppm,
+    centroid weighted by smoke, spread = bearing to the previous centroid.
+    """
+    pts = [dict(id="LADDER-01", lat=22.4196, lng=114.2068,
+                s=GAS1["smoke"], c=GAS1["co2"])]
+    for q in PEERS.values():
+        pts.append(dict(id=q["id"], lat=q["lat"], lng=q["lng"], s=q["s"], c=q["c"]))
+
+    haz = [q for q in pts if q["s"] > 200 or q["c"] > 1200]
+    if not haz:
+        PREV_FIRE.update(lat=None, lng=None, dir=None)
+        FIRE_PATH.clear()
+        return {"active": False, "lat": 0.0, "lng": 0.0, "spread": "None",
+                "ladders": 0, "confidence": 0.0, "smoke": 0.0, "sources": []}
+
+    sw = sum(q["s"] for q in haz)
+    if sw > 0:
+        lat = sum(q["s"] * q["lat"] for q in haz) / sw
+        lng = sum(q["s"] * q["lng"] for q in haz) / sw
+    else:
+        lat = sum(q["lat"] for q in haz) / len(haz)
+        lng = sum(q["lng"] for q in haz) / len(haz)
+
+    # The reference point only advances when the centroid really moves, so the
+    # last known direction stays on screen instead of flipping to STEADY on the
+    # very next poll (the dashboard polls every 1.5 s).
+    prev = None
+    if PREV_FIRE["lat"] is None:
+        spread = "NEW"
+        PREV_FIRE.update(lat=lat, lng=lng, dir=spread)
+        FIRE_PATH.append({"ts": int(time.time()), "lat": lat, "lng": lng})
+    else:
+        dn = (lat - PREV_FIRE["lat"]) * 111320.0
+        de = (lng - PREV_FIRE["lng"]) * 111320.0 * math.cos(math.radians(lat))
+        if math.hypot(dn, de) < 0.5:
+            spread = PREV_FIRE["dir"] or "STEADY"
+        else:
+            brg = (math.degrees(math.atan2(de, dn)) + 360.0) % 360.0
+            spread = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][int((brg + 22.5) // 45) % 8]
+            prev = {"lat": PREV_FIRE["lat"], "lng": PREV_FIRE["lng"]}
+            PREV_FIRE.update(lat=lat, lng=lng, dir=spread)
+            FIRE_PATH.append({"ts": int(time.time()), "lat": lat, "lng": lng})
+            del FIRE_PATH[:-FIRE_PATH_MAX]
+
+    conf = round(min(1.0, len(haz) / 2.0) * min(1.0, sw / 400.0), 2)
+    return {"active": True, "lat": lat, "lng": lng, "spread": spread,
+            "ladders": len(haz), "confidence": conf, "smoke": round(sw, 1),
+            "sources": [{"id": q["id"], "lat": q["lat"], "lng": q["lng"],
+                         "smoke": q["s"], "co2": q["c"]} for q in haz],
+            "path": list(FIRE_PATH), "prev": prev}
+
+
 def apply_line(line):
     """Parse one telemetry line and update REAL (+ event log on change)."""
     global REAL, LAST_RX
@@ -471,6 +601,379 @@ def autodetect():
     return None
 
 
+
+# =====================================================================
+#  SQLite persistence + /db explorer
+#  The DB is the source of truth for history; RAM stays the live cache.
+# =====================================================================
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ladder.db")
+DB_READONLY = dict(uri=True)
+
+DB_SCHEMA = """
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS ladders (
+  id TEXT PRIMARY KEY, name TEXT, lat REAL, lng REAL,
+  rated_load_g INTEGER DEFAULT 150000, rated_du INTEGER DEFAULT 10000,
+  commissioned_ts INTEGER, active INTEGER DEFAULT 1, notes TEXT);
+CREATE TABLE IF NOT EXISTS alarm_codes (
+  code TEXT PRIMARY KEY, severity INTEGER, du_weight INTEGER, description TEXT);
+INSERT OR IGNORE INTO alarm_codes VALUES
+  ('OK',0,0,'normal / heartbeat'),
+  ('WT UNBALANCE',1,5,'left-right load imbalance'),
+  ('TILT UNBALANCE',1,5,'tilt over threshold'),
+  ('OVERLOAD',2,50,'load above rated capacity'),
+  ('PEER ALERT',1,0,'neighbouring ladder escalated'),
+  ('GAS HAZARD',3,0,'smoke / CO2 over threshold'),
+  ('FALL DETECTED',3,500,'impact after free fall'),
+  ('UNKNOWN',1,0,'unmapped alarm state');
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ladder_id TEXT, ts INTEGER, uptime_s INTEGER, code TEXT,
+  weight_l_g REAL, weight_r_g REAL, weight_g REAL, imbalance_pct REAL,
+  tilt_deg REAL, accel_g REAL, height_cm REAL,
+  fall INTEGER DEFAULT 0, overload INTEGER DEFAULT 0, unbal INTEGER DEFAULT 0,
+  tilt_unbal INTEGER DEFAULT 0, escalated INTEGER DEFAULT 0, acked INTEGER DEFAULT 0,
+  ack_ts INTEGER, link_up INTEGER DEFAULT 1, seq INTEGER, raw TEXT,
+  UNIQUE (ladder_id, ts, code));
+CREATE TABLE IF NOT EXISTS samples (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ladder_id TEXT, ts INTEGER, weight_g REAL, tilt_deg REAL,
+  height_cm REAL, accel_g REAL, UNIQUE (ladder_id, ts));
+CREATE TABLE IF NOT EXISTS life (
+  ladder_id TEXT PRIMARY KEY, first_ts INTEGER, last_ts INTEGER,
+  service_min INTEGER DEFAULT 0, falls INTEGER DEFAULT 0, overloads INTEGER DEFAULT 0,
+  unbal INTEGER DEFAULT 0, tilt_events INTEGER DEFAULT 0, escalations INTEGER DEFAULT 0,
+  acks INTEGER DEFAULT 0, max_load_g REAL DEFAULT 0, damage_du REAL DEFAULT 0,
+  last_maintenance_ts INTEGER, updated_ts INTEGER);
+CREATE TABLE IF NOT EXISTS daily (
+  date TEXT, ladder_id TEXT, service_min INTEGER DEFAULT 0,
+  events INTEGER DEFAULT 0, falls INTEGER DEFAULT 0,
+  du_added REAL DEFAULT 0, max_load_g REAL DEFAULT 0, PRIMARY KEY (date, ladder_id));
+CREATE TABLE IF NOT EXISTS maintenance (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ladder_id TEXT, ts INTEGER,
+  kind TEXT, note TEXT, du_at_event REAL);
+CREATE TABLE IF NOT EXISTS gas (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ladder_id TEXT, ts INTEGER,
+  smoke_ppm REAL, co2_ppm REAL, aqi REAL, hazard INTEGER DEFAULT 0,
+  UNIQUE (ladder_id, ts));
+CREATE TABLE IF NOT EXISTS fire_episodes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, started_ts INTEGER, ended_ts INTEGER,
+  centroid_lat REAL, centroid_lng REAL, peak_smoke_ppm REAL,
+  ladders_involved INTEGER DEFAULT 0, spread_dir TEXT, spread_deg REAL,
+  confidence REAL, status TEXT DEFAULT 'active');
+CREATE TABLE IF NOT EXISTS fire_track (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id INTEGER, ts INTEGER,
+  lat REAL, lng REAL, spread_dir TEXT, smoke_ppm REAL,
+  UNIQUE (episode_id, ts));
+CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+CREATE INDEX IF NOT EXISTS idx_gas_ts ON gas(ts);
+CREATE VIEW IF NOT EXISTS v_ladder_health AS
+SELECT l.id AS ladder_id, l.name, l.rated_du, lf.first_ts, lf.last_ts,
+       lf.service_min, lf.falls, lf.overloads, lf.unbal, lf.tilt_events,
+       lf.max_load_g, lf.damage_du,
+       ROUND(100.0 * lf.damage_du / l.rated_du, 1) AS used_pct,
+       ROUND(l.rated_du - lf.damage_du, 1) AS du_left,
+       CASE WHEN lf.damage_du IS NULL THEN 'NO DATA'
+            WHEN lf.damage_du / l.rated_du >= 0.90 THEN 'RETIRE'
+            WHEN lf.damage_du / l.rated_du >= 0.75 THEN 'PLAN REPLACEMENT'
+            WHEN lf.damage_du / l.rated_du >= 0.50 THEN 'INSPECT QUARTERLY'
+            ELSE 'NORMAL' END AS recommendation
+FROM ladders l LEFT JOIN life lf ON lf.ladder_id = l.id;
+CREATE VIEW IF NOT EXISTS v_ladder_gas_latest AS
+SELECT g.* FROM gas g JOIN (SELECT ladder_id, MAX(ts) ts FROM gas GROUP BY ladder_id) m
+  ON m.ladder_id = g.ladder_id AND m.ts = g.ts;
+"""
+
+DB_SEEDED = {"done": False}
+DB_LAST = {"gas": 0.0, "sample": 0.0, "event_idx": 0, "episode": None}
+OPEN_EPISODE = {"id": None, "lat": None, "lng": None}
+
+
+def db_connect(readonly=False):
+    if readonly:
+        return sqlite3.connect("file:%s?mode=ro" % DB_PATH.replace("\\", "/"), **DB_READONLY)
+    con = sqlite3.connect(DB_PATH, timeout=5.0)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def db_init():
+    if DB_SEEDED["done"]:
+        return
+    con = db_connect()
+    con.executescript(DB_SCHEMA)
+    for lid, (lat, lng) in (("LADDER-01", (22.4196, 114.2068)),
+                            ("LADDER-02", (22.4201, 114.2076)),
+                            ("LADDER-03", (22.4191, 114.2082))):
+        con.execute("INSERT OR IGNORE INTO ladders (id,name,lat,lng) VALUES (?,?,?,?)",
+                    (lid, lid, lat, lng))
+    con.commit(); con.close()
+    DB_SEEDED["done"] = True
+
+
+def db_persist(d):
+    """Write the live picture to SQLite. Throttled so the file does not grow
+    faster than it needs to: gas 5 s, samples 30 s, + one row per event."""
+    db_init()          # idempotent: makes the module safe to import in tests
+    now = time.time()
+    con = db_connect()
+    try:
+        if now - DB_LAST["gas"] >= 5.0:
+            DB_LAST["gas"] = now
+            rows = [(d["id"], int(now), d["gas"]["smoke"], d["gas"]["co2"],
+                     d["gas"]["smoke"] * 0.5 + (d["gas"]["co2"] - 400) * 0.1,
+                     1 if d["gas"]["hazard"] else 0)]
+            for q in d["peers"]:
+                rows.append((q["id"], int(now), q["smoke"], q["co2"],
+                             q["smoke"] * 0.5 + (q["co2"] - 400) * 0.1,
+                             1 if (q["smoke"] > 200 or q["co2"] > 1200) else 0))
+            con.executemany("INSERT OR IGNORE INTO gas (ladder_id,ts,smoke_ppm,co2_ppm,aqi,hazard)"
+                            " VALUES (?,?,?,?,?,?)", rows)
+
+        if now - DB_LAST["sample"] >= 30.0:
+            DB_LAST["sample"] = now
+            w = d["weight"]
+            h = d["height"]
+            con.execute("INSERT OR IGNORE INTO samples (ladder_id,ts,weight_g,tilt_deg,height_cm,accel_g)"
+                        " VALUES (?,?,?,?,?,?)",
+                        (d["id"], int(now), w["total_g"], h["tilt_deg"],
+                         h["cm"] if h["valid"] else None, h["accel_g"]))
+
+        if len(REAL_LOG) > DB_LAST["event_idx"]:
+            for ev in REAL_LOG[DB_LAST["event_idx"]:]:
+                con.execute("INSERT OR IGNORE INTO events (ladder_id,ts,code,weight_g,"
+                            "tilt_deg,height_cm,fall,acked,raw) VALUES (?,?,?,?,?,?,?,?,?)",
+                            ("LADDER-01", ev.get("ts", int(now)), ev["c"], ev.get("w"),
+                             ev.get("tilt"), ev.get("h"), ev.get("fall", 0),
+                             ev.get("ack", 0), json.dumps(ev)))
+            DB_LAST["event_idx"] = len(REAL_LOG)
+
+        f = d["fire"]
+        if f["active"]:
+            if OPEN_EPISODE["id"] is None:
+                cur = con.execute("INSERT INTO fire_episodes (started_ts,centroid_lat,"
+                                  "centroid_lng,peak_smoke_ppm,ladders_involved,spread_dir,"
+                                  "spread_deg,confidence,status) VALUES (?,?,?,?,?,?,?,?, 'active')",
+                                  (int(now), f["lat"], f["lng"], f["smoke"], f["ladders"],
+                                   f["spread"], 0.0, f["confidence"]))
+                OPEN_EPISODE["id"] = cur.lastrowid
+                OPEN_EPISODE["lat"], OPEN_EPISODE["lng"] = f["lat"], f["lng"]
+                con.execute("INSERT OR IGNORE INTO fire_track (episode_id,ts,lat,lng,spread_dir,smoke_ppm)"
+                            " VALUES (?,?,?,?,?,?)",
+                            (OPEN_EPISODE["id"], int(now), f["lat"], f["lng"], f["spread"], f["smoke"]))
+            else:
+                con.execute("UPDATE fire_episodes SET centroid_lat=?, centroid_lng=?,"
+                            " peak_smoke_ppm=MAX(peak_smoke_ppm,?), ladders_involved=?,"
+                            " spread_dir=?, confidence=? WHERE id=?",
+                            (f["lat"], f["lng"], f["smoke"], f["ladders"], f["spread"],
+                             f["confidence"], OPEN_EPISODE["id"]))
+                if OPEN_EPISODE["lat"] is not None and f["prev"]:
+                    con.execute("INSERT OR IGNORE INTO fire_track (episode_id,ts,lat,lng,spread_dir,smoke_ppm)"
+                                " VALUES (?,?,?,?,?,?)",
+                                (OPEN_EPISODE["id"], int(now), f["lat"], f["lng"], f["spread"], f["smoke"]))
+                OPEN_EPISODE["lat"], OPEN_EPISODE["lng"] = f["lat"], f["lng"]
+        elif OPEN_EPISODE["id"] is not None:
+            con.execute("UPDATE fire_episodes SET status='cleared', ended_ts=? WHERE id=?",
+                        (int(now), OPEN_EPISODE["id"]))
+            OPEN_EPISODE["id"] = None
+        con.commit()
+    except sqlite3.Error as exc:
+        print("  [db] %s" % exc, flush=True)
+    finally:
+        con.close()
+
+
+def db_tables():
+    con = db_connect(readonly=True)
+    try:
+        out = []
+        for name, kind in con.execute("SELECT name,type FROM sqlite_master WHERE type IN "
+                                      "('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY type,name"):
+            n = con.execute("SELECT COUNT(*) FROM %s" % name).fetchone()[0]
+            out.append({"name": name, "kind": kind, "rows": n})
+        return out
+    finally:
+        con.close()
+
+
+def db_rows(name, limit=100, offset=0): 
+    con = db_connect(readonly=True)
+    try:
+        ok = con.execute("SELECT 1 FROM sqlite_master WHERE name=? AND type IN ('table','view')",
+                         (name,)).fetchone()
+        if not ok:
+            return None
+        cur = con.execute("SELECT * FROM %s LIMIT ? OFFSET ?" % name, (limit, offset))
+        cols = [c[0] for c in cur.description]
+        return {"columns": cols, "rows": [list(r) for r in cur.fetchall()]}
+    finally:
+        con.close()
+
+
+def db_query(q, limit=500):
+    s = q.strip().rstrip(";").strip()
+    low = s.lower()
+    if not (low.startswith("select") or low.startswith("with")):
+        return {"error": "only SELECT / WITH queries are allowed"}
+    if ";" in s:
+        return {"error": "one statement only"}
+    con = db_connect(readonly=True)
+    try:
+        cur = con.execute(s)
+        cols = [c[0] for c in cur.description] if cur.description else []
+        return {"columns": cols, "rows": [list(r) for r in cur.fetchmany(limit)]}
+    except sqlite3.Error as exc:
+        return {"error": str(exc)}
+    finally:
+        con.close()
+
+
+
+DB_HTML = r"""<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Smart Ladder - Database</title>
+<style>
+ *{box-sizing:border-box}
+ body{margin:0;background:#0f172a;color:#e2e8f0;font:14px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}
+ header{display:flex;align-items:center;gap:12px;padding:12px 18px;background:#111c34;border-bottom:1px solid #24304a}
+ header h1{font-size:16px;margin:0;font-weight:600}
+ header a{color:#7dd3fc;text-decoration:none;font-size:13px;border:1px solid #24304a;padding:4px 10px;border-radius:6px}
+ header a:hover{background:#1e293b}
+ .ver{margin-left:auto;font-size:12px;color:#7c8aa5}
+ .wrap{display:flex;gap:14px;padding:14px 18px;align-items:flex-start}
+ .side{width:210px;flex:0 0 210px}
+ .card{background:#1e293b;border:1px solid #24304a;border-radius:10px;padding:12px}
+ .card b{display:block;margin-bottom:8px;font-size:13px;color:#94a3b8;font-weight:600;letter-spacing:.04em;text-transform:uppercase}
+ .tbl{display:flex;justify-content:space-between;padding:6px 8px;border-radius:6px;cursor:pointer;font-size:13px}
+ .tbl:hover{background:#0f172a}
+ .tbl.on{background:#1d4ed8;color:#fff}
+ .tbl span.n{color:#94a3b8;font-size:11px}
+ .tbl.on span.n{color:#dbeafe}
+ .main{flex:1;min-width:0}
+ .bar{display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap}
+ .bar h2{font-size:15px;margin:0;font-weight:600}
+ .bar .meta{font-size:12px;color:#7c8aa5}
+ input,select,textarea,button{font:inherit;color:#e2e8f0;background:#0f172a;
+   border:1px solid #24304a;border-radius:6px;padding:5px 8px}
+ button{cursor:pointer}
+ button:hover{background:#1e293b}
+ button.go{background:#1d4ed8;border-color:#1d4ed8;color:#fff}
+ button.go:hover{background:#2563eb}
+ textarea{width:100%;height:74px;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;resize:vertical}
+ .grid{overflow:auto;max-height:46vh;border:1px solid #24304a;border-radius:8px;background:#0b1220}
+ table{border-collapse:collapse;width:100%;font-size:12.5px}
+ th,td{padding:5px 9px;text-align:left;white-space:nowrap;border-bottom:1px solid #1c2740}
+ th{position:sticky;top:0;background:#16233d;color:#93c5fd;font-weight:600;z-index:1}
+ td.n{text-align:right;color:#cbd5e1}
+ tr:hover td{background:#131f36}
+ .err{color:#fca5a5;font-size:13px;margin-top:6px;white-space:pre-wrap}
+ .ok{color:#86efac;font-size:12px;margin-top:6px}
+ .muted{color:#7c8aa5;font-size:12px}
+</style></head><body>
+<header>
+  <a href="/">&larr; Fleet</a>
+  <h1>Database Explorer</h1>
+  <span class="ver">SQLite &middot; ladder.db</span>
+</header>
+<div class="wrap">
+  <div class="side">
+    <div class="card">
+      <b>Tables</b>
+      <div id="tables"></div>
+      <div class="muted" id="dbinfo" style="margin-top:8px;"></div>
+    </div>
+  </div>
+  <div class="main">
+    <div class="card" style="margin-bottom:12px;">
+      <div class="bar">
+        <h2 id="tname">-</h2>
+        <span class="meta" id="tmeta"></span>
+        <span style="margin-left:auto;"></span>
+        <select id="limit" onchange="reload()">
+          <option>25</option><option selected>50</option><option>100</option><option>200</option>
+        </select>
+        <button onclick="reload()">Refresh</button>
+      </div>
+      <div class="grid"><table id="tgrid"><tbody><tr><td class="muted">pick a table</td></tr></tbody></table></div>
+    </div>
+
+    <div class="card">
+      <b>SQL (read-only, SELECT / WITH only)</b>
+      <textarea id="sql">SELECT * FROM v_ladder_gas_latest ORDER BY ts DESC LIMIT 20;</textarea>
+      <div class="bar" style="margin-top:8px;">
+        <button class="go" onclick="runQuery()">Run</button>
+        <select id="preset" onchange="applyPreset()">
+          <option value="">-- preset query --</option>
+          <option value="SELECT * FROM events ORDER BY ts DESC LIMIT 20;">latest 20 events</option>
+          <option value="SELECT * FROM fire_episodes ORDER BY started_ts DESC;">fire episodes</option>
+          <option value="SELECT * FROM fire_track ORDER BY ts;">fire centroid track</option>
+          <option value="SELECT * FROM v_ladder_gas_latest;">latest gas per ladder</option>
+          <option value="SELECT * FROM v_ladder_health;">ladder health</option>
+          <option value="SELECT code, COUNT(*) AS n FROM events GROUP BY code ORDER BY n DESC;">alarm counts</option>
+          <option value="SELECT date(datetime(started_ts,'unixepoch')) d, COUNT(*) n, MAX(peak_smoke_ppm) worst FROM fire_episodes GROUP BY d;">fires per day</option>
+        </select>
+        <span class="muted">max 500 rows</span>
+      </div>
+      <div class="err" id="qerr"></div>
+      <div class="ok" id="qok"></div>
+      <div class="grid" style="margin-top:8px;"><table id="qgrid"><tbody></tbody></table></div>
+    </div>
+  </div>
+</div>
+<script>
+const $ = i => document.getElementById(i);
+let cur = null;
+
+function esc(v){
+  if (v === null) return '<span class="muted">NULL</span>';
+  return String(v).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+}
+function render(tbl, cols, rows){
+  if (!cols.length){ tbl.innerHTML = '<tbody><tr><td class="muted">no columns</td></tr></tbody>'; return; }
+  let h = '<thead><tr>' + cols.map(c => '<th>' + esc(c) + '</th>').join('') + '</tr></thead><tbody>';
+  if (!rows.length) h += '<tr><td class="muted" colspan="' + cols.length + '">0 rows</td></tr>';
+  rows.forEach(r => {
+    h += '<tr>' + r.map(v => '<td' + (typeof v === 'number' ? ' class="n"' : '') + '>' + esc(v) + '</td>').join('') + '</tr>';
+  });
+  tbl.innerHTML = h + '</tbody>';
+}
+async function loadTables(){
+  const r = await fetch('/api/db/tables'); const d = await r.json();
+  $('tables').innerHTML = d.tables.map(t =>
+    '<div class="tbl' + (t.name === cur ? ' on' : '') + '" onclick="loadTable(\'' + t.name + '\')">' +
+    '<span>' + t.name + '</span><span class="n">' + t.rows + '</span></div>').join('');
+  const tot = d.tables.reduce((a, t) => a + t.rows, 0);
+  $('dbinfo').textContent = d.tables.length + ' objects, ' + tot + ' rows total';
+}
+async function loadTable(name){
+  cur = name;
+  const lim = $('limit').value;
+  const r = await fetch('/api/db/table?name=' + encodeURIComponent(name) + '&limit=' + lim);
+  const d = await r.json();
+  $('tname').textContent = name;
+  $('tmeta').textContent = d.rows ? (d.rows.length + ' rows shown') : '';
+  if (d.error){ $('tgrid').innerHTML = '<tbody><tr><td class="err">' + esc(d.error) + '</td></tr></tbody>'; }
+  else render($('tgrid'), d.columns, d.rows);
+  loadTables();
+}
+function reload(){ if (cur) loadTable(cur); else loadTables(); }
+function applyPreset(){
+  const v = $('preset').value; if (!v) return;
+  $('sql').value = v; runQuery();
+}
+async function runQuery(){
+  $('qerr').textContent = ''; $('qok').textContent = '';
+  const q = $('sql').value.trim(); if (!q) return;
+  const r = await fetch('/api/db/query?q=' + encodeURIComponent(q));
+  const d = await r.json();
+  if (d.error){ $('qerr').textContent = d.error; $('qgrid').innerHTML = ''; return; }
+  render($('qgrid'), d.columns, d.rows);
+  $('qok').textContent = d.rows.length + ' row(s)';
+}
+loadTables().then(() => loadTable('v_ladder_gas_latest'));
+</script>
+</body></html>"""
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -495,7 +998,7 @@ class H(BaseHTTPRequestHandler):
                           tilt_deg=p["tilt"], height_cm=p["h"], smoke=p["s"], co2=p["c"])
                      for p in PEERS.values()]
             alive = (time.time() - LAST_RX) < 5 if LAST_RX else False
-            self._send(200, "application/json", json.dumps({
+            payload = {
                 "id": "LADDER-01", "lat": 22.4196, "lng": 114.2068,
                 "weight": {"left_g": REAL["wl"], "right_g": REAL["wr"], "total_g": total,
                            "imb_pct": imb, "unbalance": REAL["w_unbal"],
@@ -505,8 +1008,33 @@ class H(BaseHTTPRequestHandler):
                            "accel_g": REAL["accel"], "fall": REAL["fall"]},
                 "alarm": {"code": REAL["code"] if alive else "NO SERIAL",
                           "active": REAL["code"] != "OK", "acked": False, "escalated": False},
-                "fire": {"active": False, "lat": 0.0, "lng": 0.0, "spread": "None"},
-                "peers": peers}))
+                "gas": {"smoke": GAS1["smoke"], "co2": GAS1["co2"],
+                        "hazard": GAS1["smoke"] > 200 or GAS1["co2"] > 1200},
+                "fire": fire_estimate(),
+                "peers": peers}
+            db_persist(payload)
+            self._send(200, "application/json", json.dumps(payload))
+        elif u == "/db":
+            self._send(200, "text/html; charset=utf-8", DB_HTML)
+        elif u == "/api/db/tables":
+            self._send(200, "application/json", json.dumps({"tables": db_tables()}))
+        elif u == "/api/db/table":
+            name = args.get("name", "")
+            try:
+                limit = max(1, min(500, int(args.get("limit", 100))))
+                offset = max(0, int(args.get("offset", 0)))
+            except ValueError:
+                limit, offset = 100, 0
+            data = db_rows(name, limit, offset)
+            if data is None:
+                self._send(404, "application/json", '{"error":"no such table"}')
+            else:
+                data.update(name=name, limit=limit, offset=offset)
+                self._send(200, "application/json", json.dumps(data))
+        elif u == "/api/db/query":
+            import urllib.parse as _up
+            q = _up.unquote(args.get("q", ""))
+            self._send(200, "application/json", json.dumps(db_query(q)))
         elif u == "/api/log":
             n = int(args.get("n", 30))
             self._send(200, "application/json",
@@ -546,6 +1074,23 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, "application/json", json.dumps(peer_full(p)))
             else:
                 self._send(404, "application/json", '{"ok":false}')
+        elif u == "/api/gas":
+            if "s1" in args: GAS1["smoke"] = float(args["s1"])
+            if "c1" in args: GAS1["co2"] = float(args["c1"])
+            for idx, pid in (("2", "LADDER-02"), ("3", "LADDER-03")):
+                q = PEERS.get(pid)
+                if not q:
+                    continue
+                if "s" + idx in args: q["s"] = float(args["s" + idx])
+                if "c" + idx in args: q["c"] = float(args["c" + idx])
+            if any(q["s"] > 200 or q["c"] > 1200 for q in PEERS.values()) \
+               or GAS1["smoke"] > 200 or GAS1["co2"] > 1200:
+                for q in PEERS.values():
+                    q["alert"] = True
+            else:
+                for q in PEERS.values():
+                    q["alert"] = False
+            self._send(200, "application/json", '{"ok":true}')
         elif u == "/api/log/clear":
             REAL_LOG.clear()
             self._send(200, "application/json", '{"ok":true}')
@@ -582,8 +1127,10 @@ def main():
     global DEBUG
     DEBUG = a.debug
 
+    db_init()
     print("=" * 58)
     print("  Smart Ladder - PC bridge")
+    print("  db       : %s" % DB_PATH)
     print("=" * 58)
 
     if not a.no_serial:
