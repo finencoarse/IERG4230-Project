@@ -106,7 +106,11 @@ DASHBOARD_HTML = r"""
     <button class="ghost" onclick="postCmd('/api/gas?s1=10&c1=420&s2=15&c2=430&s3=12&c3=410')">Reset Gas</button>
     <button class="ghost" onclick="postCmd('/api/peer_alert?clear=1')">Clear Peer Alert</button>
     <div class="fake" style="margin:8px 0 0;">Floor arrows are on each ladder card (simulated barometer).</div>
-    <div style="margin:8px 0 0;font-size:10px;opacity:.45;">dev: F O U T &nbsp;·&nbsp; A ack &nbsp;·&nbsp; X clear</div>
+    <div style="margin:10px 0 0;font:12px/1.6 ui-monospace,Consolas,monospace;color:#7f9dc0;
+                background:#0b1420;border:1px dashed #24304a;border-radius:6px;padding:6px 10px;display:inline-block;">
+      &#9000; keys: <b>F</b> fall &nbsp; <b>O</b> overload &nbsp; <b>U</b> unbalance &nbsp;
+      <b>T</b> tilt &nbsp;|&nbsp; <b>A</b> ack &nbsp; <b>X</b> clear
+    </div>
   </div>
 </div>
 
@@ -315,6 +319,27 @@ function drawMap(d){
       ctx.setLineDash([2,4]); ctx.strokeStyle = 'rgba(239,68,68,0.40)'; ctx.lineWidth = 1;
       ctx.beginPath(); ctx.moveTo(q[0], q[1]); ctx.lineTo(f[0], f[1]); ctx.stroke();
       ctx.restore();
+    });
+
+    /* (b2) every OTHER fire gets its own marker - a multi-fire site must not
+       look like one blended blob on the plan view */
+    (d.fire.fires || []).forEach((c, ci) => {
+      if (ci === 0) return;                       // the primary is drawn below
+      const q = toXY(c.lat, c.lng);
+      ctx.save();
+      ctx.strokeStyle = '#fb923c'; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(q[0] - 10, q[1]); ctx.lineTo(q[0] + 10, q[1]);
+      ctx.moveTo(q[0], q[1] - 10); ctx.lineTo(q[0], q[1] + 10);
+      ctx.stroke();
+      ctx.setLineDash([3,5]); ctx.strokeStyle = 'rgba(251,146,60,0.55)'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.arc(q[0], q[1], Math.max(14, c.radius_m || 14), 0, 6.28); ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = '#fdba74'; ctx.font = 'bold 11px sans-serif';
+      ctx.fillText('FIRE #' + (ci + 1) + '  ' + c.floor.toFixed(1) + 'F',
+                   q[0] + 14, q[1] - 10);
+      ctx.fillStyle = 'rgba(253,186,116,0.85)'; ctx.font = '10px sans-serif';
+      ctx.fillText(c.ids.join(' + '), q[0] + 14, q[1] + 4);
     });
 
     /* (c) arrow for the last movement, so 'SW' is self-evident */
@@ -945,7 +970,10 @@ BASE_RISE = 0.002             # 0.2 % per tick towards a higher reading
 RISE_TAU_S = 3.0              # how fast the smoothed value follows a rise
 FALL_TAU_S = 2.0              # ...and a fall (faster: no stale ghost readings)
 HAZ_SMOKE, HAZ_CO2 = 200.0, 1200.0
-CLUSTER_M, CLUSTER_FLOORS = 150.0, 10    # one building: ladders further apart than
+CLUSTER_M, CLUSTER_FLOORS = 150.0, 10
+CLUSTER_PREV = {}      # signature -> last position/direction of that fire
+CLUSTER_PATH = {}      # signature -> its own track points
+TRACK_WRITTEN = {}     # signature -> how many points are already in the DB    # one building: ladders further apart than
                                          # this (or >10 floors) are separate fires
 CLEAR_DELAY_S = 60.0          # all-clear must last this long
 FLOOR_GATE_S = 10.0           # freeze a floor estimate while its gas spikes
@@ -1081,6 +1109,7 @@ def compute_fire(now):
         PREV_FIRE.update(lat=None, lng=None, dir=None)
         PREV_FLOOR.update(f=None, v=None)
         FIRE_PATH.clear()
+        CLUSTER_PREV.clear(); CLUSTER_PATH.clear()
         FIRE_STATE["started"] = None
         d = dict(IDLE_FIRE); d["sources"] = out_src
         return d
@@ -1103,6 +1132,38 @@ def compute_fire(now):
                           ladders=len(g), radius_m=round(max(5.0, rms), 1),
                           ids=[q["id"] for q in g]))
     fires.sort(key=lambda f: f["smoke"], reverse=True)
+
+    # each fire gets its own bearing / floor trend / track, so two fires in two
+    # places are two independent histories (not one blended centroid)
+    for cf in fires:
+        sig = "|".join(sorted(cf["ids"]))
+        prev = CLUSTER_PREV.get(sig)
+        if prev is None:
+            cf["spread"], cf["vert"] = "NEW", "-"
+        else:
+            dn = (cf["lat"] - prev["lat"]) * 111320.0
+            de = (cf["lng"] - prev["lng"]) * 111320.0 * math.cos(math.radians(cf["lat"]))
+            if math.hypot(dn, de) < 0.5:
+                cf["spread"] = prev["dir"] or "STEADY"
+            else:
+                brg = (math.degrees(math.atan2(de, dn)) + 360.0) % 360.0
+                cf["spread"] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][int((brg + 22.5) // 45) % 8]
+            dz = cf["floor"] - prev["floor"]
+            cf["vert"] = ("UP" if dz > 0.15 else "DOWN" if dz < -0.15
+                          else (prev["vert"] or "LEVEL"))
+        CLUSTER_PREV[sig] = dict(lat=cf["lat"], lng=cf["lng"], floor=cf["floor"],
+                                 dir=cf["spread"], vert=cf["vert"])
+        path = CLUSTER_PATH.setdefault(sig, [])
+        if (not path
+                or _dist_m({"lat": cf["lat"], "lng": cf["lng"]},
+                           {"lat": path[-1]["lat"], "lng": path[-1]["lng"]}) > 0.5
+                or abs(cf["floor"] - path[-1]["floor"]) > 0.15):
+            path.append({"ts": int(now), "lat": cf["lat"], "lng": cf["lng"],
+                         "floor": cf["floor"], "spread": cf["spread"],
+                         "smoke": cf["smoke"]})
+            del path[:-FIRE_PATH_MAX]
+        cf["path"] = list(path)
+
     main = fires[0]
 
     lat, lng, wf = main["lat"], main["lng"], main["floor"]
@@ -1179,7 +1240,8 @@ def compute_fire(now):
             "fires": [{"lat": round(f["lat"], 6), "lng": round(f["lng"], 6),
                        "floor": round(f["floor"], 2), "smoke": round(f["smoke"], 0),
                        "ladders": f["ladders"], "radius_m": f["radius_m"],
-                       "ids": f["ids"]} for f in fires],
+                       "ids": f["ids"], "spread": f["spread"], "vert": f["vert"],
+                       "path": f["path"]} for f in fires],
             "sources": out_src, "path": list(FIRE_PATH), "prev": prev,
             "since": int(FIRE_STATE["started"] or now), "clearing_s": 0}
 
@@ -1370,7 +1432,7 @@ SELECT g.* FROM gas g JOIN (SELECT ladder_id, MAX(ts) ts FROM gas GROUP BY ladde
 
 DB_SEEDED = {"done": False}
 DB_LAST = {"gas": 0.0, "sample": 0.0, "event_idx": 0, "episode": None}
-OPEN_EPISODE = {"id": None, "lat": None, "lng": None}
+OPEN_EPISODES = {}     # cluster signature -> {"id":..,"lat":..,"lng":..}
 
 
 def db_connect(readonly=False):
@@ -1455,40 +1517,61 @@ def db_persist(d):
             DB_LAST["event_idx"] = len(REAL_LOG)
 
         f = d["fire"]
-        if f["active"]:
-            if OPEN_EPISODE["id"] is None:
-                cur = con.execute("INSERT INTO fire_episodes (started_ts,centroid_lat,"
-                                  "centroid_lng,centroid_floor,peak_smoke_ppm,ladders_involved,"
-                                  "spread_dir,spread_deg,spread_vert,confidence,radius_m,status)"
-                                  " VALUES (?,?,?,?,?,?,?,?,?,?,?, 'active')",
-                                  (int(now), f["lat"], f["lng"], f["floor"], f["smoke"],
-                                   f["ladders"], f["spread"], f.get("bearing_deg", 0.0),
-                                   f["vert"], f["confidence"], f.get("radius_m")))
-                OPEN_EPISODE["id"] = cur.lastrowid
-                OPEN_EPISODE["lat"], OPEN_EPISODE["lng"] = f["lat"], f["lng"]
-                con.execute("INSERT OR IGNORE INTO fire_track (episode_id,ts,lat,lng,floor,"
-                            "spread_dir,smoke_ppm) VALUES (?,?,?,?,?,?,?)",
-                            (OPEN_EPISODE["id"], int(now), f["lat"], f["lng"], f["floor"],
-                             f["spread"], f["smoke"]))
-            else:
-                con.execute("UPDATE fire_episodes SET centroid_lat=?, centroid_lng=?,"
-                            " centroid_floor=?, peak_smoke_ppm=MAX(peak_smoke_ppm,?),"
-                            " ladders_involved=MAX(ladders_involved, ?), spread_dir=?, spread_deg=?, spread_vert=?,"
-                            " confidence=?, radius_m=?, speed_m_min=?, eta_min=? WHERE id=?",
-                            (f["lat"], f["lng"], f["floor"], f["smoke"], f["ladders"],
-                             f["spread"], f.get("bearing_deg", 0.0), f["vert"], f["confidence"],
-                             f.get("radius_m"), f.get("speed_m_min"), f.get("eta_min"),
-                             OPEN_EPISODE["id"]))
-                if OPEN_EPISODE["lat"] is not None and f["prev"]:
-                    con.execute("INSERT OR IGNORE INTO fire_track (episode_id,ts,lat,lng,floor,"
-                                "spread_dir,smoke_ppm) VALUES (?,?,?,?,?,?,?)",
-                                (OPEN_EPISODE["id"], int(now), f["lat"], f["lng"], f["floor"],
-                                 f["spread"], f["smoke"]))
-                OPEN_EPISODE["lat"], OPEN_EPISODE["lng"] = f["lat"], f["lng"]
-        elif OPEN_EPISODE["id"] is not None:
-            con.execute("UPDATE fire_episodes SET status='cleared', ended_ts=? WHERE id=?",
-                        (int(now), OPEN_EPISODE["id"]))
-            OPEN_EPISODE["id"] = None
+        # one row per FIRE, not per request: two separate fires in two places
+        # must end up as two episodes with their own tracks
+        if f["active"] and not f.get("clearing_s"):
+            seen = set()
+            clusters = f.get("fires") or [dict(ids=["LADDER-01"], lat=f["lat"], lng=f["lng"],
+                                               floor=f["floor"], smoke=f["smoke"],
+                                               ladders=f["ladders"], radius_m=f.get("radius_m"),
+                                               spread=f["spread"], vert=f["vert"],
+                                               path=f.get("path") or [])]
+            for c in clusters:
+                sig = "|".join(sorted(c.get("ids") or ["LADDER-01"]))
+                seen.add(sig)
+                ep = OPEN_EPISODES.get(sig)
+                if ep is None:
+                    cur = con.execute(
+                        "INSERT INTO fire_episodes (started_ts,centroid_lat,centroid_lng,"
+                        "centroid_floor,peak_smoke_ppm,ladders_involved,spread_dir,spread_deg,"
+                        "spread_vert,confidence,radius_m,status)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?,?, 'active')",
+                        (int(now), c["lat"], c["lng"], c["floor"], c["smoke"], c["ladders"],
+                         c.get("spread") or "-", f.get("bearing_deg", 0.0),
+                         c.get("vert") or "-", f["confidence"], c.get("radius_m")))
+                    OPEN_EPISODES[sig] = {"id": cur.lastrowid, "lat": c["lat"], "lng": c["lng"]}
+                else:
+                    con.execute(
+                        "UPDATE fire_episodes SET centroid_lat=?, centroid_lng=?,"
+                        " centroid_floor=?, peak_smoke_ppm=MAX(peak_smoke_ppm,?),"
+                        " ladders_involved=MAX(ladders_involved,?), spread_dir=?,"
+                        " spread_deg=?, spread_vert=?, confidence=?, radius_m=?,"
+                        " speed_m_min=?, eta_min=? WHERE id=?",
+                        (c["lat"], c["lng"], c["floor"], c["smoke"], c["ladders"],
+                         c.get("spread") or "-", f.get("bearing_deg", 0.0),
+                         c.get("vert") or "-", f["confidence"], c.get("radius_m"),
+                         f.get("speed_m_min"), f.get("eta_min"), ep["id"]))
+                    ep["lat"], ep["lng"] = c["lat"], c["lng"]
+                path = c.get("path") or []
+                done = TRACK_WRITTEN.get(sig, 0)
+                for p_ in path[done:]:
+                    con.execute("INSERT OR IGNORE INTO fire_track (episode_id,ts,lat,lng,"
+                                "floor,spread_dir,smoke_ppm) VALUES (?,?,?,?,?,?,?)",
+                                (OPEN_EPISODES[sig]["id"], p_["ts"], p_["lat"], p_["lng"],
+                                 p_["floor"], p_.get("spread") or "-", p_.get("smoke")))
+                TRACK_WRITTEN[sig] = len(path)
+            for sig in list(OPEN_EPISODES):
+                if sig not in seen:          # that fire is gone
+                    con.execute("UPDATE fire_episodes SET status='cleared', ended_ts=?"
+                                " WHERE id=?", (int(now), OPEN_EPISODES[sig]["id"]))
+                    OPEN_EPISODES.pop(sig, None)
+                    TRACK_WRITTEN.pop(sig, None)
+        elif not f["active"]:
+            for sig, ep in list(OPEN_EPISODES.items()):
+                con.execute("UPDATE fire_episodes SET status='cleared', ended_ts=?"
+                            " WHERE id=?", (int(now), ep["id"]))
+                OPEN_EPISODES.pop(sig, None)
+                TRACK_WRITTEN.pop(sig, None)
         con.commit()
     except sqlite3.Error as exc:
         print("  [db] %s" % exc, flush=True)
