@@ -106,6 +106,7 @@ DASHBOARD_HTML = r"""
     <button class="ghost" onclick="postCmd('/api/gas?s1=10&c1=420&s2=15&c2=430&s3=12&c3=410')">Reset Gas</button>
     <button class="ghost" onclick="postCmd('/api/peer_alert?clear=1')">Clear Peer Alert</button>
     <div class="fake" style="margin:8px 0 0;">Floor arrows are on each ladder card (simulated barometer).</div>
+    <div style="margin:8px 0 0;font-size:10px;opacity:.45;">dev: F O U T &nbsp;·&nbsp; A ack &nbsp;·&nbsp; X clear</div>
   </div>
 </div>
 
@@ -212,6 +213,10 @@ async function loadFleet(){
       '<div class="row"><span class="k">Tilt</span><span>' + r.tilt.toFixed(1) + '&deg;</span></div>' +
       '<div class="row"><span class="k">Height</span><span>' + (r.h > 0 ? r.h.toFixed(0) + ' cm' : '--') + '</span></div>' +
       '<div class="row"><span class="k">Pressure</span><span>' + r.pres.toFixed(2) + ' kPa</span></div>' +
+      '<div class="row"><span class="k">Position</span><span>' +
+        '<button class="mini" title="move 5 m west (Shift = 25 m)" onclick="event.stopPropagation();movePos(\'' + r.id + '\',event.shiftKey?-25:-5,0)">&#9664;</button> ' +
+        '<button class="mini" title="move 5 m east (Shift = 25 m)" onclick="event.stopPropagation();movePos(\'' + r.id + '\',event.shiftKey?25:5,0)">&#9654;</button>' +
+      '</span></div>' +
       '<div class="row"><span class="k">Floor</span><span>' + r.floor + 'F ' +
         '<button class="mini" title="move down one floor" onclick="event.stopPropagation();moveFloor(\'' + r.id + '\',-1)">&#9660;</button> ' +
         '<button class="mini" title="move up one floor" onclick="event.stopPropagation();moveFloor(\'' + r.id + '\',1)">&#9650;</button>' +
@@ -371,9 +376,18 @@ function drawElev(d){
   const L = 92, R = cv.width - 170, T = 18, B = cv.height - 30;
   const span = Math.max(1, hi - lo);
   const yAt = f => B - ((f - lo) / span) * (B - T);
+  /* x follows the real longitude, so moving a ladder east/west shows up here
+     (it used to be evenly spaced by sort order, which ignored the movement) */
+  const lnMin = Math.min.apply(null, sorted.map(n => n.lng));
+  const lnMax = Math.max.apply(null, sorted.map(n => n.lng));
+  const lnSpan = (lnMax - lnMin) || 1e-6;
   const xAt = id => {
-    const i = sorted.findIndex(n => n.id === id);
-    return L + 46 + (i * (R - L - 92)) / Math.max(1, (sorted.length - 1));
+    const n = sorted.find((q) => q.id === id);
+    if (!n || lnMax === lnMin) {                       // all on one line: even spacing
+      const i = sorted.findIndex(q => q.id === id);
+      return L + 46 + (i * (R - L - 92)) / Math.max(1, (sorted.length - 1));
+    }
+    return L + 46 + ((n.lng - lnMin) / lnSpan) * (R - L - 92);
   };
 
   /* building shell */
@@ -554,6 +568,23 @@ async function replayFire(id){
     if (REPLAY.i >= REPLAY.pts.length){ clearInterval(REPLAY.timer); REPLAY.timer = null; }
     if (lastStatus){ drawMap(lastStatus); drawElev(lastStatus); }
   }, 320);
+}
+
+/* quiet controls: no visible buttons, single key press */
+document.addEventListener('keydown', function (ev) {
+  const tag = (ev.target && ev.target.tagName) || '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  const k = ev.key.toLowerCase();
+  const map = {f:'FALL', o:'OVERLOAD', u:'UNBALANCE', t:'TILT'};
+  if (map[k]) { fetch('/api/sim/alarm?code=' + map[k], {method:'POST'}).then(poll); }
+  else if (k === 'a') { fetch('/api/sim/alarm?ack=1', {method:'POST'}).then(poll); }
+  else if (k === 'x') { fetch('/api/sim/alarm?clear=1', {method:'POST'}).then(poll); }
+});
+
+async function movePos(id, de, dn){
+  await fetch('/api/pos?id=' + encodeURIComponent(id) + '&de=' + de + '&dn=' + dn,
+              {method:'POST'});
+  poll();
 }
 
 async function moveFloor(id, d){
@@ -790,6 +821,72 @@ def estimate_floor(lid, floor_pos):
                 alt_m=round(alt, 2), floor_src="sim-baro")
 
 
+POS_SIM = {}          # lid -> {"lat":..,"lng":..} once a ladder has been moved
+
+# ---------------------------------------------------------------------
+#  Simulated alarm (bench has no hardware)
+#  Kept deliberately quiet: no visible "simulate" button, triggered by a
+#  single key press. DISCLOSE IT when presenting - it is an injected input,
+#  not a real sensor event.
+# ---------------------------------------------------------------------
+ACK_ESCALATE_S = 15.0
+SIM_ALARM = {"code": None, "since": 0.0, "acked": False, "acked_at": None,
+             "escalated": False, "lid": "LADDER-01"}
+ALARM_CODES = ("FALL", "OVERLOAD", "UNBALANCE", "TILT")
+
+
+def alarm_view(alive):
+    """Alarm block of /api/status: simulated state wins over the serial state."""
+    now = time.time()
+    if SIM_ALARM["code"]:
+        esc = (not SIM_ALARM["acked"]) and (now - SIM_ALARM["since"] >= ACK_ESCALATE_S)
+        if esc and not SIM_ALARM["escalated"]:
+            SIM_ALARM["escalated"] = True
+            db_sim_event(SIM_ALARM["code"], escalated=1)
+        return {"code": SIM_ALARM["code"], "active": True, "acked": SIM_ALARM["acked"],
+                "escalated": SIM_ALARM["escalated"], "since": int(SIM_ALARM["since"]),
+                "acked_at": SIM_ALARM["acked_at"], "sim": True}
+    return {"code": REAL["code"] if alive else "NO SERIAL",
+            "active": REAL["code"] != "OK", "acked": False, "escalated": False,
+            "since": None, "acked_at": None, "sim": False}
+
+
+def db_sim_event(code, acked=0, escalated=0, ack_ts=None):
+    """Write an injected alarm into `events` so the audit trail stays real."""
+    try:
+        con = db_connect()
+        try:
+            con.execute("INSERT INTO events (ladder_id,ts,code,weight_g,tilt_deg,height_cm,"
+                        "fall,acked,ack_ts,raw) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        (SIM_ALARM["lid"], int(time.time()), code, REAL["wl"] + REAL["wr"],
+                         REAL["tilt"], REAL["h"] if REAL["h_valid"] else None,
+                         1 if code == "FALL" else 0, acked, ack_ts, "simulated"))
+            con.commit()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        pass
+
+
+def pos_of(lid):
+    """Current horizontal position: simulation override, else the registry value."""
+    st = POS_SIM.get(lid)
+    if st:
+        return st["lat"], st["lng"]
+    if lid == "LADDER-01":
+        return 22.4196, 114.2068
+    q = PEERS[lid]
+    return q["lat"], q["lng"]
+
+
+def move_pos(lid, d_east=0.0, d_north=0.0):
+    lat, lng = pos_of(lid)
+    dlat = d_north / 111320.0
+    dlng = d_east / (111320.0 * math.cos(math.radians(lat)))
+    POS_SIM[lid] = {"lat": lat + dlat, "lng": lng + dlng}
+    return POS_SIM[lid]
+
+
 def current_floor(lid):
     """What the fire maths uses: the estimate if we have one, else the registry."""
     st = FLOOR_SIM.get(lid)
@@ -944,9 +1041,11 @@ def _regress(path):
 
 
 def compute_fire(now):
-    pts = [dict(id="LADDER-01", lat=22.4196, lng=114.2068, s=GAS1["smoke"], c=GAS1["co2"])]
+    p1 = pos_of("LADDER-01")
+    pts = [dict(id="LADDER-01", lat=p1[0], lng=p1[1], s=GAS1["smoke"], c=GAS1["co2"])]
     for q in PEERS.values():
-        pts.append(dict(id=q["id"], lat=q["lat"], lng=q["lng"], s=q["s"], c=q["c"]))
+        pp = pos_of(q["id"])
+        pts.append(dict(id=q["id"], lat=pp[0], lng=pp[1], s=q["s"], c=q["c"]))
 
     for q in pts:
         _track_gas(q["id"], q["s"], q["c"], now)
@@ -1655,17 +1754,18 @@ class H(BaseHTTPRequestHandler):
             diff = abs(REAL["wl"] - REAL["wr"])
             imb = (diff / total * 100.0) if total >= MINACT else 0.0
             e1 = estimate_floor("LADDER-01", FLOOR_SIM.get("LADDER-01", {"pos": REAL_FLOOR})["pos"])
-            peers = [dict(id=p["id"], lat=p["lat"], lng=p["lng"],
+            peers = [dict(id=p["id"], lat=pos_of(p["id"])[0], lng=pos_of(p["id"])[1],
                           floor=estimate_floor(p["id"], FLOOR_SIM.get(p["id"], {"pos": p["floor"]})["pos"])["floor_est"],
                           floor_registry=p["floor"],
                           pressure_pa=estimate_floor(p["id"], FLOOR_SIM.get(p["id"], {"pos": p["floor"]})["pos"])["pressure_pa"],
-                          alert=p["alert"], hazard=(p["s"] > 200 or p["c"] > 1200),
+                          alert=(p["alert"] or bool(SIM_ALARM["code"])),
+                          hazard=(p["s"] > 200 or p["c"] > 1200),
                           status=peer_status(p), total_g=p["wl"] + p["wr"],
                           tilt_deg=p["tilt"], height_cm=p["h"], smoke=p["s"], co2=p["c"])
                      for p in PEERS.values()]
             alive = (time.time() - LAST_RX) < 5 if LAST_RX else False
             payload = {
-                "id": "LADDER-01", "lat": 22.4196, "lng": 114.2068,
+                "id": "LADDER-01", "lat": pos_of("LADDER-01")[0], "lng": pos_of("LADDER-01")[1],
                 "floor": e1["floor_est"], "floor_registry": REAL_FLOOR,
                 "baro": {"pressure_pa": e1["pressure_pa"], "alt_m": e1["alt_m"],
                          "floor_raw": e1["floor_raw"], "src": e1["floor_src"]},
@@ -1675,8 +1775,7 @@ class H(BaseHTTPRequestHandler):
                 "height": {"tilt_deg": REAL["tilt"], "tilt_unbal": REAL["tilt_unbal"],
                            "cm": REAL["h"], "valid": REAL["h_valid"],
                            "accel_g": REAL["accel"], "fall": REAL["fall"]},
-                "alarm": {"code": REAL["code"] if alive else "NO SERIAL",
-                          "active": REAL["code"] != "OK", "acked": False, "escalated": False},
+                "alarm": alarm_view(alive),
                 "gas": {"smoke": GAS1["smoke"], "co2": GAS1["co2"],
                         "hazard": GAS1["smoke"] > 200 or GAS1["co2"] > 1200},
                 "fire": fire_estimate(),
@@ -1747,6 +1846,41 @@ class H(BaseHTTPRequestHandler):
                 self._send(404, "application/json", '{"ok":false}')
         elif u == "/api/fire/config":
             self._fire_api(u, args)
+        elif u == "/api/sim/alarm":
+            global SIM_ALARM
+            if args.get("clear"):
+                SIM_ALARM.update(code=None, since=0.0, acked=False, acked_at=None,
+                                 escalated=False)
+            elif args.get("ack"):
+                SIM_ALARM["acked"] = True
+                SIM_ALARM["acked_at"] = int(time.time())
+                db_sim_event(SIM_ALARM["code"] or "ACK",
+                             acked=1, ack_ts=int(time.time()))
+            else:
+                code = (args.get("code") or "").upper()
+                if code and code not in ALARM_CODES:
+                    self._send(400, "application/json",
+                               '{"ok":false,"error":"code must be FALL|OVERLOAD|UNBALANCE|TILT"}')
+                    return
+                if code:
+                    SIM_ALARM.update(code=code, since=time.time(), acked=False,
+                                     acked_at=None, escalated=False)
+                    db_sim_event(code)
+                else:
+                    SIM_ALARM.update(code=code or None, since=time.time() if code else 0.0)
+            self._send(200, "application/json", json.dumps({"ok": True, "alarm": alarm_view(True)}))
+        elif u == "/api/pos":
+            lid = args.get("id", "")
+            if lid != "LADDER-01" and lid not in PEERS:
+                self._send(404, "application/json", '{"ok":false,"error":"unknown ladder"}')
+                return
+            if "lat" in args and "lng" in args:
+                POS_SIM[lid] = {"lat": float(args["lat"]), "lng": float(args["lng"])}
+            else:
+                move_pos(lid, float(args.get("de", 0)), float(args.get("dn", 0)))
+            la, ln = pos_of(lid)
+            self._send(200, "application/json",
+                       json.dumps({"ok": True, "id": lid, "lat": round(la, 6), "lng": round(ln, 6)}))
         elif u == "/api/floor":
             lid = args.get("id", "")
             if lid != "LADDER-01" and lid not in PEERS:
