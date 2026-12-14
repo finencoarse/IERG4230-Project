@@ -3,8 +3,12 @@
 
 #include <Arduino.h>
 #include "Config.h"
-#include "Weight.h"
-#include "MEMS3AXIS.h"
+#include "WeightSensor.h"
+#if USE_ANALOG_ACCEL
+  #include "AnalogAccel.h"
+#else
+  #include "MEMS3AXIS.h"
+#endif
 #include "LinkPacket.h"   // telemetry frame pushed by the Nano
 
 struct SensorTelemetry {
@@ -26,8 +30,16 @@ struct SensorTelemetry {
   float accelMagG;            // Total |a| in g
   bool  fallDetected;         // Latched until cleared
 
+  // Per-sensor angles, measured relative to the pose at power-on
+  float roll1Deg;
+  float pitch1Deg;
+  float roll2Deg;
+  float pitch2Deg;
+
   // Sensor Health
   bool  imuOk;
+  bool  imu1Ok;
+  bool  imu2Ok;
 };
 
 class LadderSensors {
@@ -54,23 +66,13 @@ class LadderSensors {
     void updateUltrasonic();
 
     SensorTelemetry data;
-    LIS3DSH imu;
-
-#if USE_DUAL_HX711
-    HX711 scaleLeft;
-    HX711 scaleRight;
+#if USE_ANALOG_ACCEL
+    AnalogAccel accel1;
+    AnalogAccel accel2;
 #else
-    HX711 scaleShared;
-    enum MuxState {
-      MUX_READ_LEFT = 0,
-      MUX_SETTLE_RIGHT,
-      MUX_READ_RIGHT,
-      MUX_SETTLE_LEFT
-    } muxState;
-    uint8_t settleDiscardCount;
-    long offsetLeft;
-    long offsetRight;
+    LIS3DSH imu;
 #endif
+    WeightSensor weights;
 
     // Fall state machine
     bool inFreeFall;

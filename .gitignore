@@ -9,3 +9,9 @@ __pycache__/
 *.db
 *.db-wal
 *.db-shm
+
+# Arduino IDE working copy (root .ino/.cpp/.h are canonical)
+/SmartLadder/
+
+# Private Python runtime downloaded by SmartLadder.bat
+tools/pc_server/python/

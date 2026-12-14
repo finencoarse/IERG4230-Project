@@ -9,6 +9,18 @@
 // 1 = Two separate HX711 boards (Left on GPIO12, Right on GPIO4, shared SCK on GPIO13)
 #define USE_DUAL_HX711 0
 
+// 0 = HC-SR04 not fitted: its NA2/NA3 pins now carry two analog accelerometers.
+// Keeps the ultrasonic trigger/echo code from driving/reading those analog pins.
+#define USE_ULTRASONIC 0
+
+// AVR Nano bench: two analog 3-axis accelerometers on all six ADC pins.
+// The ESP8266 gateway build keeps the original LIS3DSH I2C path.
+#if defined(__AVR__)
+  #define USE_ANALOG_ACCEL 1
+#else
+  #define USE_ANALOG_ACCEL 0
+#endif
+
 // ===================== BOARD SELECT =====================
 // The same firmware runs on two different boards:
 //   ESP8266  : WiFi + web dashboard + flash event log (does everything)
@@ -74,17 +86,31 @@
 #define PIN_I2C_SCL        A5      // NA5
 #define I2C_BEGIN()        Wire.begin()     // AVR core takes no pin arguments
 
-#define PIN_HX711_SCK      A0      // NA0
-#define PIN_HX711_DT_L     A1      // NA1
-#if USE_DUAL_HX711
-  #define PIN_HX711_DT_R   A6      // NA6 (input only - ok for DOUT)
-  #define PIN_US_TRIG      4       // ND4 (keeps NA2 free)
-#else
-  #define PIN_US_TRIG      A2      // NA2
+// Two analog 3-axis accelerometers use all six ADC-capable rows.
+#if USE_ANALOG_ACCEL
+  #define PIN_ACC1_X       A0      // NA0
+  #define PIN_ACC1_Y       A1      // NA1
+  #define PIN_ACC1_Z       A2      // NA2
+  #define PIN_ACC2_X       A3      // NA3
+  #define PIN_ACC2_Y       A6      // NA6
+  #define PIN_ACC2_Z       A7      // NA7
+  // Workaround: sensor #2 Z on NA7 is dead (reads ~0 V). Use sensor #1's
+  // Z signal (NA2) for both modules, assuming the two Z axes are the same.
+  // Set to 0 after repairing the NA7/Z wire to use each module's own Z.
+  #define ACCEL_SHARE_Z    1
 #endif
-#define PIN_US_ECHO        A3      // NA3 (HC-SR04 is 5V, Nano is 5V -> direct)
-#define PIN_BUZZER         3       // ND3 - also drives LED1 on the board
-#define PIN_LED_ALARM      3       // same pin: Buzzer drops the LED mirror
+
+#define PIN_HX711_SCK      4       // ND4 (bench HX711 SCK - verified by probe)
+#define PIN_HX711_DT_L     3       // ND3 (bench HX711 DT - verified by probe)
+#if USE_DUAL_HX711
+  #define PIN_HX711_DT_R   5       // ND5 (second HX711 board DT)
+#endif
+#if USE_ULTRASONIC
+  #define PIN_US_TRIG      A2      // NA2 (only when the HC-SR04 is fitted)
+  #define PIN_US_ECHO      A3      // NA3
+#endif
+#define PIN_BUZZER         6       // ND6 - also drives LED3 on the board
+#define PIN_LED_ALARM      6       // same pin: Buzzer drops the LED mirror
                                    // when both macros are equal (see Buzzer.cpp)
 #define PIN_ACK_BTN        2       // ND2 - on-board switch SW11, no wiring
 #define ACK_BTN_IS_ANALOG  0
@@ -93,7 +119,7 @@
 // The 128x64 framebuffer is malloc'd at begin() and costs 1 KB of the Nano's
 // 2 KB RAM (static usage is already ~800 B). If the board resets or hangs,
 // set this to 0: the OLED stays blank, Serial + buzzer + LED keep working.
-#define USE_OLED           1
+#define USE_OLED           0       // no OLED on this bench; frees the 1 KB framebuffer
 #endif  // BOARD_HAS_NETWORK
 
 // OLED Display

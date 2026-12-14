@@ -1,5 +1,14 @@
 # SmartLadder — what it is, what the pins do, and how to wire it
 
+> **Bench override (2026-12-14):** `Config.h` now matches the current bench:
+> HX711 DT = **ND3/D3**, SCK = **ND4/D4**; buzzer = **ND6/D6**; `USE_ULTRASONIC 0`
+> and `USE_OLED 0` (no HC-SR04, no OLED). The Nano build reads the two analog 3-axis accelerometers on
+> NA0/NA1/NA2 and NA3/NA6/NA7 (sensor #2 Z is taken from sensor #1's NA2 via
+> `ACCEL_SHARE_Z 1` because NA7 is dead) and reports per-sensor roll/pitch angles (relative
+> to the power-on pose) on the serial link and PC dashboard. The ESP8266 build
+> keeps the original LIS3DSH I²C path. The original main-board wiring below is
+> kept for reference.
+
 Written 2025-12-05 against the `IERG4230-Project-feature-event-log` checkout.
 Every hardware statement below is taken from the course documents in
 `Desktop\Work Files\IERG4230\Project` and `\Admin`, not from guesswork:

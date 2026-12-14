@@ -58,6 +58,23 @@ static void pushToEsp(const SensorTelemetry &t);
 
 unsigned long lastLogMs = 0;
 
+#if !BOARD_HAS_NETWORK
+static void printAccelAngles(const SensorTelemetry &t) {
+  Serial.print(F(" A1:"));
+  if (t.imu1Ok) {
+    Serial.print(t.roll1Deg, 1); Serial.print(','); Serial.print(t.pitch1Deg, 1);
+  } else {
+    Serial.print(F("--,--"));
+  }
+  Serial.print(F(" A2:"));
+  if (t.imu2Ok) {
+    Serial.print(t.roll2Deg, 1); Serial.print(','); Serial.print(t.pitch2Deg, 1);
+  } else {
+    Serial.print(F("--,--"));
+  }
+}
+#endif
+
 void setup() {
   Serial.begin(115200);
   delay(200);
@@ -171,7 +188,9 @@ void loop() {
     if (t.heightValid) Serial.print(t.heightCm, 1); else Serial.print(F("--"));
     Serial.print(F("cm |a|:")); Serial.print(t.accelMagG, 2);
     Serial.print(F("g Alm:")); Serial.print(alarms.getCodeString());
-    Serial.print(F(" link:")); Serial.println(lastLinkErr);
+    Serial.print(F(" link:")); Serial.print(lastLinkErr);
+    printAccelAngles(t);
+    Serial.println();
 #endif
   }
 

@@ -2,16 +2,6 @@
 #include <math.h>
 
 LadderSensors::LadderSensors()
-#if USE_DUAL_HX711
-  : scaleLeft(PIN_HX711_DT_L, PIN_HX711_SCK, 128),
-    scaleRight(PIN_HX711_DT_R, PIN_HX711_SCK, 128)
-#else
-  : scaleShared(PIN_HX711_DT_L, PIN_HX711_SCK, 128),
-    muxState(MUX_READ_LEFT),
-    settleDiscardCount(0),
-    offsetLeft(0),
-    offsetRight(0)
-#endif
 {
   memset(&data, 0, sizeof(data));
   inFreeFall = false;
@@ -23,11 +13,30 @@ LadderSensors::LadderSensors()
 }
 
 bool LadderSensors::begin() {
+#if USE_ULTRASONIC
   pinMode(PIN_US_TRIG, OUTPUT);
   digitalWrite(PIN_US_TRIG, LOW);
   pinMode(PIN_US_ECHO, INPUT);
+#endif
 
+#if USE_ANALOG_ACCEL
+  accel1.begin(PIN_ACC1_X, PIN_ACC1_Y, PIN_ACC1_Z);
+#if ACCEL_SHARE_Z
+  // Sensor #2 Z is dead on NA7: sample sensor #1's live Z pin for both.
+  accel2.begin(PIN_ACC2_X, PIN_ACC2_Y, PIN_ACC1_Z);
+#else
+  accel2.begin(PIN_ACC2_X, PIN_ACC2_Y, PIN_ACC2_Z);
+#endif
+  data.imu1Ok = accel1.isLive();
+  data.imu2Ok = accel2.isLive();
+  data.imuOk = data.imu1Ok || data.imu2Ok;
+  baselineTiltDeg = 0.0f;
+  if (!data.imu1Ok) Serial.println(F("[WARN] accel #1 has a channel at 0 V / 5 V - check NA0/NA1/NA2"));
+  if (!data.imu2Ok) Serial.println(F("[WARN] accel #2 has a channel at 0 V / 5 V - check NA3/NA6/NA7"));
+#else
   data.imuOk = imu.enableDefault();
+  data.imu1Ok = data.imuOk;
+  data.imu2Ok = false;
   if (!data.imuOk) {
     Serial.println(F("[WARN] LIS3DSH init failed - check I2C wiring (0x1D)"));
   } else {
@@ -36,33 +45,21 @@ bool LadderSensors::begin() {
       baselineTiltDeg = atan2f(gy, sqrtf(gx * gx + gz * gz)) * 57.29578f;
     }
   }
+#endif
 
+  weights.begin();
   tareWeights();
   return data.imuOk;
 }
 
 void LadderSensors::tareWeights() {
-#if USE_DUAL_HX711
-  scaleLeft.set_scale(HX711_SCALE_LEFT);
-  scaleRight.set_scale(HX711_SCALE_RIGHT);
-  scaleLeft.tare(10);
-  scaleRight.tare(10);
-#else
-  scaleShared.set_gain(128);
-  delay(420); // Wait for Ch A settling
-  offsetLeft = scaleShared.read_average(8);
-
-  scaleShared.set_gain(32);
-  delay(420); // Wait for Ch B settling
-  offsetRight = scaleShared.read_average(8);
-
-  scaleShared.set_gain_nonblocking(128);
-  muxState = MUX_SETTLE_LEFT;
-  settleDiscardCount = 4;
-#endif
+  weights.tare();
   data.weightLeftG = 0.0f;
   data.weightRightG = 0.0f;
   data.weightTotalG = 0.0f;
+  data.weightImbalancePct = 0.0f;
+  data.weightUnbalance = false;
+  data.weightOverload = false;
 }
 
 void LadderSensors::clearFallLatch() {
@@ -96,6 +93,12 @@ bool LadderSensors::applyLinkPacket(const LinkPacket &p) {
 
   data.accelMagG = (float)p.accelG100 / 100.0f;
   data.imuOk     = (p.flags & LINK_F_IMU_OK) != 0;
+  data.roll1Deg  = data.tiltDeg;
+  data.pitch1Deg = 0.0f;
+  data.roll2Deg  = 0.0f;
+  data.pitch2Deg = 0.0f;
+  data.imu1Ok    = data.imuOk;
+  data.imu2Ok    = false;
 
   if (p.flags & LINK_F_FALL) data.fallDetected = true;   // latched
 
@@ -107,81 +110,19 @@ bool LadderSensors::applyLinkPacket(const LinkPacket &p) {
 void LadderSensors::update() {
   updateWeight();
   updateImuAndFall();
+#if USE_ULTRASONIC
   updateUltrasonic();
+#endif
 }
 
 void LadderSensors::updateWeight() {
-#if USE_DUAL_HX711
-  long raw;
-  if (scaleLeft.read_nonblocking(raw)) {
-    float g = (float)(raw - scaleLeft.get_offset()) / HX711_SCALE_LEFT;
-    data.weightLeftG = (g < 0.0f) ? 0.0f : g;
-  }
-  if (scaleRight.read_nonblocking(raw)) {
-    float g = (float)(raw - scaleRight.get_offset()) / HX711_SCALE_RIGHT;
-    data.weightRightG = (g < 0.0f) ? 0.0f : g;
-  }
-#else
-  // Single HX711 mux state machine: discards 4 conversions (~400 ms @ 10 SPS)
-  // after switching between Ch A (128) and Ch B (32) per HX711 datasheet Table 2.
-  long raw = 0;
-  if (!scaleShared.is_ready()) return;
-
-  switch (muxState) {
-    case MUX_SETTLE_LEFT:
-      scaleShared.set_gain_nonblocking(128);
-      scaleShared.read();
-      if (--settleDiscardCount == 0) {
-        muxState = MUX_READ_LEFT;
-      }
-      break;
-
-    case MUX_READ_LEFT:
-      // Schedule next conversion on Ch B (32) during trailing clock pulses
-      scaleShared.set_gain_nonblocking(32);
-      raw = scaleShared.read();
-      {
-        float g = (float)(raw - offsetLeft) / HX711_SCALE_LEFT;
-        data.weightLeftG = (g < 0.0f) ? 0.0f : g;
-      }
-      settleDiscardCount = 4;
-      muxState = MUX_SETTLE_RIGHT;
-      break;
-
-    case MUX_SETTLE_RIGHT:
-      scaleShared.set_gain_nonblocking(32);
-      scaleShared.read();
-      if (--settleDiscardCount == 0) {
-        muxState = MUX_READ_RIGHT;
-      }
-      break;
-
-    case MUX_READ_RIGHT:
-      // Schedule next conversion on Ch A (128)
-      scaleShared.set_gain_nonblocking(128);
-      raw = scaleShared.read();
-      {
-        float g = (float)(raw - offsetRight) / HX711_SCALE_RIGHT;
-        data.weightRightG = (g < 0.0f) ? 0.0f : g;
-      }
-      settleDiscardCount = 4;
-      muxState = MUX_SETTLE_LEFT;
-      break;
-  }
-#endif
-
-  data.weightTotalG = data.weightLeftG + data.weightRightG;
-  data.weightOverload = (data.weightTotalG > WEIGHT_MAX_TOTAL_G);
-
-  float diff = fabsf(data.weightLeftG - data.weightRightG);
-  if (data.weightTotalG >= WEIGHT_MIN_ACTIVE_G) {
-    data.weightImbalancePct = (diff / data.weightTotalG) * 100.0f;
-    data.weightUnbalance = (diff > WEIGHT_UNBAL_MIN_DIFF_G) &&
-                           ((diff / data.weightTotalG) > WEIGHT_UNBAL_RATIO);
-  } else {
-    data.weightImbalancePct = 0.0f;
-    data.weightUnbalance = false;
-  }
+  weights.update();
+  data.weightLeftG = weights.leftG();
+  data.weightRightG = weights.rightG();
+  data.weightTotalG = weights.totalG();
+  data.weightImbalancePct = weights.imbalancePct();
+  data.weightUnbalance = weights.unbalanced();
+  data.weightOverload = weights.overloaded();
 }
 
 void LadderSensors::updateImuAndFall() {
@@ -189,17 +130,42 @@ void LadderSensors::updateImuAndFall() {
   if (now - lastImuMs < 20UL) return; // Poll at 50 Hz
   lastImuMs = now;
 
+#if USE_ANALOG_ACCEL
+  accel1.update();
+  accel2.update();
+  data.roll1Deg = accel1.rollDeg();
+  data.pitch1Deg = accel1.pitchDeg();
+  data.roll2Deg = accel2.rollDeg();
+  data.pitch2Deg = accel2.pitchDeg();
+  data.imu1Ok = accel1.isLive();
+  data.imu2Ok = accel2.isLive();
+  data.imuOk = data.imu1Ok || data.imu2Ok;
+  data.accelMagG = data.imu1Ok ? accel1.magnitudeG()
+                               : (data.imu2Ok ? accel2.magnitudeG() : 0.0f);
+  data.tiltDeg = data.imu1Ok ? accel1.rollDeg()
+                             : (data.imu2Ok ? accel2.rollDeg() : 0.0f);
+  if (!data.imuOk) {
+    data.heightTiltUnbalance = false;
+    return;
+  }
+#else
   float gx = 0, gy = 0, gz = 0;
   if (!imu.readAccelG(&gx, &gy, &gz)) {
     data.imuOk = false;
+    data.imu1Ok = false;
+    data.imu2Ok = false;
     return;
   }
   data.imuOk = true;
-
+  data.imu1Ok = true;
+  data.imu2Ok = false;
   data.accelMagG = sqrtf(gx * gx + gy * gy + gz * gz);
-
-  // Roll angle across Left-Right ladder rails (Y-axis vs X/Z plane)
   data.tiltDeg = atan2f(gy, sqrtf(gx * gx + gz * gz)) * 57.29578f;
+  data.roll1Deg = data.tiltDeg;
+  data.pitch1Deg = 0.0f;
+  data.roll2Deg = 0.0f;
+  data.pitch2Deg = 0.0f;
+#endif
 
   // Low-pass filter tilt check when not in freefall
   if (data.accelMagG > 0.7f && data.accelMagG < 1.3f) {
@@ -236,6 +202,7 @@ void LadderSensors::updateImuAndFall() {
 }
 
 void LadderSensors::updateUltrasonic() {
+#if USE_ULTRASONIC
   unsigned long now = millis();
   if (now - lastUsMs < US_POLL_INTERVAL_MS) return;
   lastUsMs = now;
@@ -264,4 +231,8 @@ void LadderSensors::updateUltrasonic() {
 
   prevHeightCm = distCm;
   data.heightCm = distCm;
+#else
+  data.heightValid = false;
+  data.heightCm = 0.0f;
+#endif
 }

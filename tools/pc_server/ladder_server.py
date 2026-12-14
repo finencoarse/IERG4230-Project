@@ -183,7 +183,9 @@ async function loadFleet(){
     id:d.id, real:true, floor:d.floor, reg:d.floor_registry,
     pres:(d.baro ? d.baro.pressure_pa / 1000 : 0),
     code:d.alarm.code, total:d.weight.total_g,
-    tilt:d.height.tilt_deg, h:d.height.cm, extra:d.height.accel_g.toFixed(2)+' g'
+    tilt:d.height.tilt_deg, h:d.height.cm, extra:d.height.accel_g.toFixed(2)+' g',
+    roll1:d.height.roll1_deg, pitch1:d.height.pitch1_deg,
+    roll2:d.height.roll2_deg, pitch2:d.height.pitch2_deg
   }];
   d.peers.forEach(p => rows.push({
     id:p.id, real:false, floor:p.floor, reg:p.floor_registry,
@@ -215,6 +217,8 @@ async function loadFleet(){
         '<span class="pill ' + pillClass(r.code) + '">' + r.code + '</span></div>' +
       '<div class="row"><span class="k">Total weight</span><span>' + r.total.toFixed(0) + ' g</span></div>' +
       '<div class="row"><span class="k">Tilt</span><span>' + r.tilt.toFixed(1) + '&deg;</span></div>' +
+      (r.real ? '<div class="row"><span class="k">Accel #1</span><span>' + (r.roll1 == null ? '--' : r.roll1.toFixed(1) + '&deg; / ' + r.pitch1.toFixed(1) + '&deg;') + '</span></div>' +
+                '<div class="row"><span class="k">Accel #2</span><span>' + (r.roll2 == null ? '--' : r.roll2.toFixed(1) + '&deg; / ' + r.pitch2.toFixed(1) + '&deg;') + '</span></div>' : '') +
       '<div class="row"><span class="k">Height</span><span>' + (r.h > 0 ? r.h.toFixed(0) + ' cm' : '--') + '</span></div>' +
       '<div class="row"><span class="k">Pressure</span><span>' + r.pres.toFixed(2) + ' kPa</span></div>' +
       '<div class="row"><span class="k">Position</span><span>' +
@@ -660,8 +664,10 @@ async function loadReal(){
       '<div class="row"><span class="k">Imbalance</span><span>' + w.imb_pct.toFixed(1) + ' %' + (w.unbalance ? ' !' : '') + '</span></div>' +
       '<div class="row"><span class="k">Overload</span><span>' + (w.overload ? 'YES' : 'no') + '</span></div>' +
     '</div>' +
-    '<div class="card"><b>Motion (LIS3DSH)</b>' +
-      '<div class="row"><span class="k">Tilt</span><span>' + t.tilt_deg.toFixed(1) + ' &deg;' + (t.tilt_unbal ? ' !' : '') + '</span></div>' +
+    '<div class="card"><b>Motion (3-axis analog)</b>' +
+      '<div class="row"><span class="k">Tilt (primary)</span><span>' + t.tilt_deg.toFixed(1) + ' &deg;' + (t.tilt_unbal ? ' !' : '') + '</span></div>' +
+      '<div class="row"><span class="k">Accel #1 roll / pitch</span><span>' + (t.roll1_deg == null ? '--' : t.roll1_deg.toFixed(1) + '&deg; / ' + t.pitch1_deg.toFixed(1) + '&deg;') + '</span></div>' +
+      '<div class="row"><span class="k">Accel #2 roll / pitch</span><span>' + (t.roll2_deg == null ? '--' : t.roll2_deg.toFixed(1) + '&deg; / ' + t.pitch2_deg.toFixed(1) + '&deg;') + '</span></div>' +
       '<div class="row"><span class="k">|a| magnitude</span><span>' + t.accel_g.toFixed(2) + ' g</span></div>' +
       '<div class="row"><span class="k">Fall detected</span><span>' + (t.fall ? 'YES' : 'no') + '</span></div>' +
     '</div>' +
@@ -778,7 +784,7 @@ LINK_ERR = 0
 LAST_RX = 0.0
 REAL = dict(wl=0.0, wr=0.0, tilt=0.0, h=-1.0, accel=0.0, code="OK",
             fall=False, tilt_unbal=False, w_unbal=False, overload=False,
-            h_valid=False)
+            h_valid=False, roll1=None, pitch1=None, roll2=None, pitch2=None)
 REAL_LOG = []          # [{"ts":epoch,"up":ms,"c":code,"w":..,"tilt":..,"h":..,"fall":..}]
 PEERS = {
     "LADDER-02": dict(id="LADDER-02", lat=22.4201, lng=114.2076, floor=5, wl=120.0, wr=118.0,
@@ -921,6 +927,9 @@ def current_floor(lid):
 LINE_RE = re.compile(
     r"L:(-?\d+(?:\.\d+)?)g R:(-?\d+(?:\.\d+)?)g Tilt:(-?\d+(?:\.\d+)?)d "
     r"H:(--|-?\d+(?:\.\d+)?)cm \|a\|:(\d+(?:\.\d+)?)g Alm:(\S[^|]*?) link:(\d+)")
+ACCEL_RE = re.compile(
+    r" A1:(--|-?\d+(?:\.\d+)?),(--|-?\d+(?:\.\d+)?) "
+    r"A2:(--|-?\d+(?:\.\d+)?),(--|-?\d+(?:\.\d+)?)")
 
 
 def peer_status(p):
@@ -1284,6 +1293,14 @@ def apply_line(line):
                 tilt_unbal=(code == "TILT UNBALANCE"),
                 w_unbal=(code == "WT UNBALANCE"),
                 overload=(code == "OVERLOAD"))
+    ma = ACCEL_RE.search(line)
+    if ma:
+        REAL["roll1"] = None if ma.group(1) == "--" else float(ma.group(1))
+        REAL["pitch1"] = None if ma.group(2) == "--" else float(ma.group(2))
+        REAL["roll2"] = None if ma.group(3) == "--" else float(ma.group(3))
+        REAL["pitch2"] = None if ma.group(4) == "--" else float(ma.group(4))
+    else:
+        REAL["roll1"] = REAL["pitch1"] = REAL["roll2"] = REAL["pitch2"] = None
     if code != old:
         REAL_LOG.append(dict(ts=int(time.time()), up=0, c=code,
                              w=int(total), tilt=int(round(tilt)),
@@ -1857,7 +1874,9 @@ class H(BaseHTTPRequestHandler):
                            "overload": REAL["overload"]},
                 "height": {"tilt_deg": REAL["tilt"], "tilt_unbal": REAL["tilt_unbal"],
                            "cm": REAL["h"], "valid": REAL["h_valid"],
-                           "accel_g": REAL["accel"], "fall": REAL["fall"]},
+                           "accel_g": REAL["accel"], "fall": REAL["fall"],
+                           "roll1_deg": REAL["roll1"], "pitch1_deg": REAL["pitch1"],
+                           "roll2_deg": REAL["roll2"], "pitch2_deg": REAL["pitch2"]},
                 "alarm": alarm_view(alive),
                 "gas": {"smoke": GAS1["smoke"], "co2": GAS1["co2"],
                         "hazard": GAS1["smoke"] > 200 or GAS1["co2"] > 1200},

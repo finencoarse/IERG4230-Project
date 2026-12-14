@@ -14,7 +14,7 @@ Write-Host "=== 1/4 link frame layout (real LinkPacket.h) ===" -ForegroundColor 
 if ($LASTEXITCODE -eq 0) { .\test_link.exe; if ($LASTEXITCODE -ne 0) { $fail++ } } else { $fail++ }
 
 Write-Host "=== 2/4 gateway decode (real LadderSensors.cpp) ===" -ForegroundColor Cyan
-& $gpp -std=c++11 -Wall -Wextra -I stub -I .. -include stub/Weight.h -include stub/MEMS3AXIS.h test_link_decode.cpp ../LadderSensors.cpp -o test_link_decode.exe
+& $gpp -std=c++11 -Wall -Wextra -I stub -I .. -include stub/Weight.h -include stub/MEMS3AXIS.h test_link_decode.cpp ../LadderSensors.cpp ../WeightSensor.cpp -o test_link_decode.exe
 if ($LASTEXITCODE -eq 0) { .\test_link_decode.exe; if ($LASTEXITCODE -ne 0) { $fail++ } } else { $fail++ }
 
 Write-Host "=== 3/4 PC bridge server (simulated serial) ===" -ForegroundColor Cyan
