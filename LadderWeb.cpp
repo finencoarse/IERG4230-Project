@@ -237,8 +237,10 @@ async function loadReal(){
       '<div class="row"><span class="k">Imbalance</span><span>' + w.imb_pct.toFixed(1) + ' %' + (w.unbalance ? ' !' : '') + '</span></div>' +
       '<div class="row"><span class="k">Overload</span><span>' + (w.overload ? 'YES' : 'no') + '</span></div>' +
     '</div>' +
-    '<div class="card"><b>Motion (LIS3DSH)</b>' +
-      '<div class="row"><span class="k">Tilt</span><span>' + t.tilt_deg.toFixed(1) + ' &deg;' + (t.tilt_unbal ? ' !' : '') + '</span></div>' +
+    '<div class="card"><b>Motion (3-axis analog)</b>' +
+      '<div class="row"><span class="k">Tilt (primary)</span><span>' + t.tilt_deg.toFixed(1) + ' &deg;' + (t.tilt_unbal ? ' !' : '') + '</span></div>' +
+      '<div class="row"><span class="k">Accel #1 roll / pitch</span><span>' + (t.imu1_ok ? t.roll1_deg.toFixed(1) + '&deg; / ' + t.pitch1_deg.toFixed(1) + '&deg;' : '--') + '</span></div>' +
+      '<div class="row"><span class="k">Accel #2 roll / pitch</span><span>' + (t.imu2_ok ? t.roll2_deg.toFixed(1) + '&deg; / ' + t.pitch2_deg.toFixed(1) + '&deg;' : '--') + '</span></div>' +
       '<div class="row"><span class="k">|a| magnitude</span><span>' + t.accel_g.toFixed(2) + ' g</span></div>' +
       '<div class="row"><span class="k">Fall detected</span><span>' + (t.fall ? 'YES' : 'no') + '</span></div>' +
     '</div>' +
@@ -696,6 +698,12 @@ void LadderWeb::handleApiStatus() {
   json += "\"cm\":"         + String(t.heightCm, 1) + ",";
   json += "\"valid\":"      + String(t.heightValid ? "true" : "false") + ",";
   json += "\"accel_g\":"    + String(t.accelMagG, 2) + ",";
+  json += "\"roll1_deg\":"  + String(t.roll1Deg, 1) + ",";
+  json += "\"pitch1_deg\":" + String(t.pitch1Deg, 1) + ",";
+  json += "\"roll2_deg\":"  + String(t.roll2Deg, 1) + ",";
+  json += "\"pitch2_deg\":" + String(t.pitch2Deg, 1) + ",";
+  json += "\"imu1_ok\":"    + String(t.imu1Ok ? "true" : "false") + ",";
+  json += "\"imu2_ok\":"    + String(t.imu2Ok ? "true" : "false") + ",";
   json += "\"fall\":"       + String(t.fallDetected ? "true" : "false") + "},";
 
   json += "\"alarm\":{";

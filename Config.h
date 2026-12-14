@@ -142,7 +142,7 @@
 #define LADDER_LNG         114.2068f
 
 // ===================== NANO -> ESP LINK (I2C) =====================
-// The Nano is the I2C master and pushes a fixed 18-byte packet; the ESP8266
+// The Nano is the I2C master and pushes a fixed 26-byte packet; the ESP8266
 // listens as a slave. SW66 on the project board must be ON (down position):
 // UP physically disconnects SDA/SCL between the two boards.
 #define ESP_I2C_ADDR       0x42

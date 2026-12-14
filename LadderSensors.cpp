@@ -92,13 +92,13 @@ bool LadderSensors::applyLinkPacket(const LinkPacket &p) {
   data.heightCm    = (p.heightCm < 0) ? 0.0f : (float)p.heightCm;
 
   data.accelMagG = (float)p.accelG100 / 100.0f;
-  data.imuOk     = (p.flags & LINK_F_IMU_OK) != 0;
-  data.roll1Deg  = data.tiltDeg;
-  data.pitch1Deg = 0.0f;
-  data.roll2Deg  = 0.0f;
-  data.pitch2Deg = 0.0f;
-  data.imu1Ok    = data.imuOk;
-  data.imu2Ok    = false;
+  data.roll1Deg  = (float)p.roll1Deg10 / 10.0f;
+  data.pitch1Deg = (float)p.pitch1Deg10 / 10.0f;
+  data.roll2Deg  = (float)p.roll2Deg10 / 10.0f;
+  data.pitch2Deg = (float)p.pitch2Deg10 / 10.0f;
+  data.imu1Ok    = (p.flags & LINK_F_IMU1_OK) != 0;
+  data.imu2Ok    = (p.flags & LINK_F_IMU2_OK) != 0;
+  data.imuOk     = ((p.flags & LINK_F_IMU_OK) != 0) || data.imu1Ok || data.imu2Ok;
 
   if (p.flags & LINK_F_FALL) data.fallDetected = true;   // latched
 

@@ -2,7 +2,7 @@
  * Smart Ladder IoT Firmware
  *
  *   Arduino Nano   : owns the sensors + OLED + buzzer + ACK button and
- *                    pushes one 18-byte frame every 500 ms over I2C.
+ *                    pushes one 26-byte frame every 500 ms over I2C.
  *   ESP8266-12E/F  : WiFi + web dashboard + flash event log. With
  *                    USE_NANO_LINK=1 it is the I2C SLAVE at 0x42 and reads
  *                    no sensor of its own; with 0 it reads them itself.
@@ -25,7 +25,7 @@
 #endif
 
 #if BOARD_HAS_NETWORK && USE_NANO_LINK
-// The Nano pushes one 18-byte frame every LINK_PUSH_MS. onReceive() runs in
+// The Nano pushes one 26-byte frame every LINK_PUSH_MS. onReceive() runs in
 // the Wire ISR, so it only copies bytes; the decode happens in loop().
 static volatile uint8_t linkBuf[sizeof(LinkPacket)];
 static volatile bool    linkReady = false;
@@ -58,7 +58,6 @@ static void pushToEsp(const SensorTelemetry &t);
 
 unsigned long lastLogMs = 0;
 
-#if !BOARD_HAS_NETWORK
 static void printAccelAngles(const SensorTelemetry &t) {
   Serial.print(F(" A1:"));
   if (t.imu1Ok) {
@@ -73,7 +72,6 @@ static void printAccelAngles(const SensorTelemetry &t) {
     Serial.print(F("--,--"));
   }
 }
-#endif
 
 void setup() {
   Serial.begin(115200);
@@ -179,6 +177,7 @@ void loop() {
     Serial.printf(" link:%s seq:%u", sensors.linkAlive() ? "UP" : "DOWN",
                   (unsigned)sensors.linkSeq());
   #endif
+    printAccelAngles(t);
     Serial.println();
 #else
     Serial.print(F("L:"));    Serial.print(t.weightLeftG, 1);
@@ -199,7 +198,7 @@ void loop() {
 
 #if !BOARD_HAS_NETWORK
 // ---------------------------------------------------------------------
-//  Nano -> ESP8266: pack the telemetry into 18 bytes and push it over I2C.
+//  Nano -> ESP8266: pack the telemetry into 26 bytes and push it over I2C.
 //  endTransmission() returns 0 when the ESP acknowledged, 2 when nobody is
 //  listening yet (ESP not flashed / SW66 open) - the Nano keeps running.
 // ---------------------------------------------------------------------
@@ -216,12 +215,18 @@ static void pushToEsp(const SensorTelemetry &t) {
   p.tiltDeg10 = (int16_t)(t.tiltDeg * 10.0f);
   p.heightCm  = t.heightValid ? (int16_t)t.heightCm : -1;
   p.accelG100 = (uint16_t)(t.accelMagG * 100.0f);
+  p.roll1Deg10  = (int16_t)(t.roll1Deg * 10.0f);
+  p.pitch1Deg10 = (int16_t)(t.pitch1Deg * 10.0f);
+  p.roll2Deg10  = (int16_t)(t.roll2Deg * 10.0f);
+  p.pitch2Deg10 = (int16_t)(t.pitch2Deg * 10.0f);
   p.flags     = (t.fallDetected        ? LINK_F_FALL       : 0)
               | (t.heightTiltUnbalance ? LINK_F_TILT_UNBAL : 0)
               | (t.weightUnbalance     ? LINK_F_WT_UNBAL   : 0)
               | (t.weightOverload      ? LINK_F_OVERLOAD   : 0)
               | (t.heightValid         ? LINK_F_HEIGHT_OK  : 0)
-              | (t.imuOk               ? LINK_F_IMU_OK     : 0);
+              | (t.imuOk               ? LINK_F_IMU_OK     : 0)
+              | (t.imu1Ok              ? LINK_F_IMU1_OK    : 0)
+              | (t.imu2Ok              ? LINK_F_IMU2_OK    : 0);
   p.alarm     = (uint8_t)alarms.getState().code;
   p.uptimeS   = (uint16_t)(millis() / 1000UL);
 

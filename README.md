@@ -5,7 +5,7 @@
 > and `USE_OLED 0` (no HC-SR04, no OLED). The Nano build reads the two analog 3-axis accelerometers on
 > NA0/NA1/NA2 and NA3/NA6/NA7 (sensor #2 Z is taken from sensor #1's NA2 via
 > `ACCEL_SHARE_Z 1` because NA7 is dead) and reports per-sensor roll/pitch angles (relative
-> to the power-on pose) on the serial link and PC dashboard. The ESP8266 build
+> to the power-on pose) on the serial link, PC dashboard and ESP web. The ESP8266 build
 > keeps the original LIS3DSH I²C path. The sections below describe the original
 > main-board wiring.
 

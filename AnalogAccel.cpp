@@ -2,7 +2,7 @@
 #include <math.h>
 
 #define FILTER_ALPHA 0.25f
-#define RAD_TO_DEG   57.29578f
+#define ACCEL_RAD_TO_DEG 57.29578f
 
 AnalogAccel::AnalogAccel()
   : pinX_(0), pinY_(1), pinZ_(2),   // real pins are passed to begin(); numeric defaults keep the ESP build compiling
@@ -36,8 +36,8 @@ void AnalogAccel::begin(uint8_t pinX, uint8_t pinY, uint8_t pinZ) {
   }
   restMag_ = norm3(rest_);
   if (restMag_ < 1.0f) restMag_ = 1.0f;
-  restRoll_ = atan2f(rest_[1], rest_[2]) * RAD_TO_DEG;
-  restPitch_ = atan2f(rest_[0], sqrtf(rest_[1] * rest_[1] + rest_[2] * rest_[2])) * RAD_TO_DEG;
+  restRoll_ = atan2f(rest_[1], rest_[2]) * ACCEL_RAD_TO_DEG;
+  restPitch_ = atan2f(rest_[0], sqrtf(rest_[1] * rest_[1] + rest_[2] * rest_[2])) * ACCEL_RAD_TO_DEG;
 
   axesOk_ = true;
   for (uint8_t i = 0; i < 3; i++) {
@@ -57,8 +57,8 @@ void AnalogAccel::update() {
   }
   magRel_ = norm3(cur_) / restMag_;
   live_ = axesOk_ && (magRel_ > 0.5f && magRel_ < 2.5f);
-  float roll = atan2f(cur_[1], cur_[2]) * RAD_TO_DEG;
-  float pitch = atan2f(cur_[0], sqrtf(cur_[1] * cur_[1] + cur_[2] * cur_[2])) * RAD_TO_DEG;
+  float roll = atan2f(cur_[1], cur_[2]) * ACCEL_RAD_TO_DEG;
+  float pitch = atan2f(cur_[0], sqrtf(cur_[1] * cur_[1] + cur_[2] * cur_[2])) * ACCEL_RAD_TO_DEG;
   rollRel_ = wrap180(roll - restRoll_);
   pitchRel_ = wrap180(pitch - restPitch_);
 }

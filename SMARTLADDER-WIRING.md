@@ -5,7 +5,7 @@
 > and `USE_OLED 0` (no HC-SR04, no OLED). The Nano build reads the two analog 3-axis accelerometers on
 > NA0/NA1/NA2 and NA3/NA6/NA7 (sensor #2 Z is taken from sensor #1's NA2 via
 > `ACCEL_SHARE_Z 1` because NA7 is dead) and reports per-sensor roll/pitch angles (relative
-> to the power-on pose) on the serial link and PC dashboard. The ESP8266 build
+> to the power-on pose) on the serial link, PC dashboard and ESP web. The ESP8266 build
 > keeps the original LIS3DSH I²C path. The original main-board wiring below is
 > kept for reference.
 
@@ -39,7 +39,7 @@ OLED    ┼ A4/A5   I2C 0x3C  -> local status screen                           �
 Buzzer  ┤ ND3     alarm patterns (LED1 lights with it, hard-wired)           │
 SW11    ┤ ND2     ACK button, long-press = tare                              │
         └───────────────────────┬────────────────────────────────────────────┘
-                                │ I2C, Nano = master, 18-byte frame / 500 ms
+                                │ I2C, Nano = master, 26-byte frame / 500 ms
                                 │ ESP = slave 0x42   (SW66 must be ON)
         ┌───────────────────────┴──────────── ESP8266-12E/F ─────────────────┐
         │ WiFi STA "AP1" -> web dashboard, SPIFFS event log, alarm manager,  │
@@ -226,7 +226,7 @@ is dead even if it still says UP.
 |---|---|
 | Address | `0x42` (7-bit) |
 | Direction | Nano = master/writer, ESP = slave/listener |
-| Frame | 18 bytes, little endian, `static_assert` guarded in `LinkPacket.h` |
+| Frame | 26 bytes, little endian, `static_assert` guarded in `LinkPacket.h` |
 | Rate | every 500 ms (`LINK_PUSH_MS`) |
 | Fields | magic 0xA5, version 1, seq, weightL/R (g), tilt×10, height (−1 invalid), accel×100, flags, alarm code, uptime |
 | Bus | A4/A5 on the Nano ↔ ESP GPIO2/GPIO0, through SW66 |
@@ -258,7 +258,7 @@ too slow — should not happen now, the handler only copies bytes).
 | # | File | Bug | Effect | Fix |
 |---|---|---|---|---|
 | 1 | `Buzzer.cpp` | on the Nano `PIN_BUZZER == PIN_LED_ALARM == 3`; the ctor did `digitalWrite(3, HIGH)` "LED off" | **buzzer stuck on from boot**, and `silence()` re-enabled it | ctor drops the LED mirror when the pins are equal |
-| 2 | `SmartLadder.ino` / `LadderSensors` | nothing ever called `Wire.begin(sda, scl, 0x42)` or `onReceive`; `LinkPacket.h` had no reader | the Nano's frame was never decoded — `link:` could only ever be 2 | ESP is now the slave at 0x42, ISR copies 18 bytes, `applyLinkPacket()` rebuilds the telemetry |
+| 2 | `SmartLadder.ino` / `LadderSensors` | nothing ever called `Wire.begin(sda, scl, 0x42)` or `onReceive`; `LinkPacket.h` had no reader | the Nano's frame was never decoded — `link:` could only ever be 2 | ESP is now the slave at 0x42, ISR copies 26 bytes, `applyLinkPacket()` rebuilds the telemetry |
 | 3 | `SmartLadder.ino` | in gateway mode the ESP still ran `sensors.begin()/update()` | two I2C masters on one bus → corrupted LIS3DSH reads | gateway build skips all local sensors and the local tare |
 | 4 | `Config.h` | comment claimed ND4/NA4 are not on the header | you would look for pins that are there | comment now matches the silk-screen |
 | 5 | `config.h` → `Config.h` | `#include "Config.h"` vs a file named `config.h` | builds on Windows, breaks on macOS/Linux CI | renamed to match |
@@ -277,7 +277,7 @@ esp8266:esp8266:nodemcuv2       31692 B RAM (39%)      344360 B flash (32%)
 
 | Test | Executes | Checks |
 |---|---|---|
-| `sim\test_link.cpp` | real `LinkPacket.h` | 18 bytes, field offsets 0…16, little-endian on the wire, negative weight/tilt and `height=-1` survive |
+| `sim\test_link.cpp` | real `LinkPacket.h` | 26 bytes, field offsets 0…24, little-endian on the wire, negative weight/tilt/angles and `height=-1` survive |
 | `sim\test_link_decode.cpp` | real `LadderSensors::applyLinkPacket()` | grams, tilt/10, imbalance %, latched fall, height → invalid, link timeout, bad magic/version rejected |
 | `sim\test_pc_server.py` | real `tools/pc_server/ladder_server.py` | serial parser, all alarm codes, one log entry per *change*, `/api/status`, `/api/log`, `/api/peer` |
 | `sim\extract_dashboard.mjs` | both dashboard copies | `node --check` on the embedded JavaScript |

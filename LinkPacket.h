@@ -4,7 +4,7 @@
 #include <Arduino.h>
 
 // =====================================================================
-//  Nano  <->  ESP8266  binary packet (18 bytes, little endian)
+//  Nano  <->  ESP8266  binary packet (26 bytes, little endian)
 //
 //  Nano  = I2C master, pushes one packet every ESP_PUSH_MS
 //  ESP   = I2C slave at 0x42, decodes it back into SensorTelemetry
@@ -14,7 +14,7 @@
 // =====================================================================
 
 #define LINK_MAGIC    0xA5
-#define LINK_VERSION  1
+#define LINK_VERSION  2
 #define LINK_PUSH_MS  500UL
 
 struct __attribute__((packed)) LinkPacket {
@@ -29,6 +29,10 @@ struct __attribute__((packed)) LinkPacket {
   uint8_t  flags;      // see LINK_F_* below
   uint8_t  alarm;      // AlarmCode enum value (0 = OK)
   uint16_t uptimeS;    // millis()/1000, wraps after ~18 h
+  int16_t  roll1Deg10; // accel #1 roll * 10
+  int16_t  pitch1Deg10;// accel #1 pitch * 10
+  int16_t  roll2Deg10; // accel #2 roll * 10
+  int16_t  pitch2Deg10;// accel #2 pitch * 10
 };
 
 // flags bit map
@@ -38,8 +42,10 @@ struct __attribute__((packed)) LinkPacket {
 #define LINK_F_OVERLOAD    0x08
 #define LINK_F_HEIGHT_OK   0x10
 #define LINK_F_IMU_OK      0x20
+#define LINK_F_IMU1_OK     0x40
+#define LINK_F_IMU2_OK     0x80
 
 // The wire format must never drift silently
-static_assert(sizeof(LinkPacket) == 18, "LinkPacket size changed - bump LINK_VERSION");
+static_assert(sizeof(LinkPacket) == 26, "LinkPacket size changed - bump LINK_VERSION");
 
 #endif

@@ -38,9 +38,13 @@ static LinkPacket makeFrame() {
   p.tiltDeg10 = -93;                      // -9.3 deg
   p.heightCm  = 143;
   p.accelG100 = 113;                      // 1.13 g
-  p.flags     = LINK_F_HEIGHT_OK | LINK_F_IMU_OK | LINK_F_WT_UNBAL;
+  p.flags     = LINK_F_HEIGHT_OK | LINK_F_IMU_OK | LINK_F_WT_UNBAL | LINK_F_IMU1_OK | LINK_F_IMU2_OK;
   p.alarm     = 1;                        // AlarmCode ALM_WEIGHT_UNBAL
   p.uptimeS   = 300;
+  p.roll1Deg10 = -93;
+  p.pitch1Deg10 = 25;
+  p.roll2Deg10 = 41;
+  p.pitch2Deg10 = -17;
   return p;
 }
 
@@ -58,7 +62,13 @@ int main() {
   CHECK(t.heightValid == true);
   CHECK(NEAR(t.heightCm, 143.0f, 0.01f));
   CHECK(NEAR(t.accelMagG, 1.13f, 0.001f));
+  CHECK(NEAR(t.roll1Deg, -9.3f, 0.001f));
+  CHECK(NEAR(t.pitch1Deg, 2.5f, 0.001f));
+  CHECK(NEAR(t.roll2Deg, 4.1f, 0.001f));
+  CHECK(NEAR(t.pitch2Deg, -1.7f, 0.001f));
   CHECK(t.imuOk == true);
+  CHECK(t.imu1Ok == true);
+  CHECK(t.imu2Ok == true);
   CHECK(t.weightUnbalance == true);
   CHECK(t.weightOverload == false);
   CHECK(t.heightTiltUnbalance == false);
