@@ -65,6 +65,10 @@ class LadderWeb {
 
     bool requireAuth();
     bool requireCsrf();
+#if SECURITY_PROXY_PY
+    void handleProxyRequest();
+    bool proxyToPython(bool setCsrfCookie);
+#endif
     int         peerIndexFromArg();
     const char *peerStatus(const PeerLadder &p);
     void        peerPushLog(int idx, const char *code);

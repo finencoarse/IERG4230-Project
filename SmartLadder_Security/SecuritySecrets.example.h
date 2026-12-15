@@ -16,4 +16,10 @@
 #define SECURITY_USE_STA 0
 #define SECURITY_AP_MAX_CLIENTS 1
 
+// 1 = authenticate and proxy the old PC Python dashboard (all functions).
+// 0 = built-in ESP dashboard only.
+#define SECURITY_PROXY_PY 0
+#define SECURITY_PY_SERVER_IP "192.168.4.2"
+#define SECURITY_PY_SERVER_PORT 8766
+
 #endif

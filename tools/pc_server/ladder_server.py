@@ -2,12 +2,13 @@
 """
 Smart Ladder - PC bridge server (no WiFi needed).
 
-Reads the Arduino Nano over USB serial, serves the dashboard, and opens
-your browser.
+Reads the Arduino Nano or the ESP8266 security gateway over USB serial,
+serves the dashboard, and opens your browser.
 
     pip install pyserial
     python ladder_server.py            # auto-detects the Arduino COM port
     python ladder_server.py --com COM5 # force a port
+    python ladder_server.py --com COM9 --bind 192.168.4.2  # ESP gateway; secure proxy backend
     python ladder_server.py --port 9000 --no-browser
     python ladder_server.py --debug    # echo every raw serial line
 
@@ -134,6 +135,25 @@ DASHBOARD_HTML = r"""
 </div>
 
 <script>
+function slCsrf(){
+  var parts = document.cookie.split(';');
+  for (var i = 0; i < parts.length; i++) {
+    var p = parts[i].trim();
+    if (p.indexOf('SL_CSRF=') === 0) return decodeURIComponent(p.substring(8));
+  }
+  return '';
+}
+(function(){
+  var rawFetch = window.fetch.bind(window);
+  window.fetch = function(url, opt){
+    if (opt && String(opt.method || 'GET').toUpperCase() === 'POST') {
+      var copy = Object.assign({}, opt);
+      copy.headers = Object.assign({}, opt.headers || {}, {'X-CSRF-Token': slCsrf()});
+      return rawFetch(url, copy);
+    }
+    return rawFetch(url, opt);
+  };
+})();
 const REAL = 'LADDER-01';
 let curId = null, mode = null, builtFor = null;
 let lastFleetHtml = '', lastRealHtml = '';   // avoid needless DOM rebuilds
@@ -926,7 +946,11 @@ def current_floor(lid):
     return float(REAL_FLOOR if lid == "LADDER-01" else PEERS[lid]["floor"])
 LINE_RE = re.compile(
     r"L:(-?\d+(?:\.\d+)?)g R:(-?\d+(?:\.\d+)?)g Tilt:(-?\d+(?:\.\d+)?)d "
-    r"H:(--|-?\d+(?:\.\d+)?)cm \|a\|:(\d+(?:\.\d+)?)g Alm:(\S[^|]*?) link:(\d+)")
+    # The Nano prints link:<error-code>; the ESP gateway forwards telemetry
+    # as link:UP/DOWN seq:<n>. Accept both so the PC backend can read the
+    # ESP serial directly and the Nano can stay off USB.
+    r"H:(--|-?\d+(?:\.\d+)?)cm \|a\|:(\d+(?:\.\d+)?)g Alm:(\S[^|]*?) "
+    r"link:(?:\d+|UP|DOWN)(?: seq:\d+)?")
 ACCEL_RE = re.compile(
     r" A1:(--|-?\d+(?:\.\d+)?),(--|-?\d+(?:\.\d+)?) "
     r"A2:(--|-?\d+(?:\.\d+)?),(--|-?\d+(?:\.\d+)?)")
@@ -1352,6 +1376,7 @@ def autodetect():
         score = 0
         if "arduino" in blob: score += 3
         if "ch340" in blob or "ch341" in blob: score += 3
+        if "cp210" in blob or "silicon labs" in blob: score += 4
         if "usb" in blob: score += 1
         hits.append((score, p.device, p.description))
     hits.sort(reverse=True)
@@ -1734,6 +1759,25 @@ DB_HTML = r"""<!doctype html><html><head><meta charset="utf-8">
   </div>
 </div>
 <script>
+function slCsrf(){
+  var parts = document.cookie.split(';');
+  for (var i = 0; i < parts.length; i++) {
+    var p = parts[i].trim();
+    if (p.indexOf('SL_CSRF=') === 0) return decodeURIComponent(p.substring(8));
+  }
+  return '';
+}
+(function(){
+  var rawFetch = window.fetch.bind(window);
+  window.fetch = function(url, opt){
+    if (opt && String(opt.method || 'GET').toUpperCase() === 'POST') {
+      var copy = Object.assign({}, opt);
+      copy.headers = Object.assign({}, opt.headers || {}, {'X-CSRF-Token': slCsrf()});
+      return rawFetch(url, copy);
+    }
+    return rawFetch(url, opt);
+  };
+})();
 const $ = i => document.getElementById(i);
 let cur = null;
 
@@ -2042,6 +2086,8 @@ def main():
     ap.add_argument("--com", help="serial port, e.g. COM5 (default: auto)")
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--port", type=int, default=PORT)
+    ap.add_argument("--bind", default="0.0.0.0",
+                    help="listen address, e.g. 192.168.4.2 (default 0.0.0.0)")
     ap.add_argument("--no-browser", action="store_true")
     ap.add_argument("--no-serial", action="store_true")
     ap.add_argument("--debug", action="store_true",
@@ -2073,7 +2119,7 @@ def main():
     if not a.no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
 
-    srv = ThreadingHTTPServer(("0.0.0.0", a.port), H)
+    srv = ThreadingHTTPServer((a.bind, a.port), H)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

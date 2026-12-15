@@ -7,6 +7,7 @@
 #include "LadderWeb.h"
 #include <math.h>
 #include <stdio.h>
+#include <WiFiClient.h>
 
 static const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
@@ -431,12 +432,20 @@ void LadderWeb::begin() {
            (unsigned long)ESP.random(), (unsigned long)ESP.random(),
            (unsigned long)ESP.random(), (unsigned long)ESP.random());
 
+  // ESP8266WebServer only exposes headers explicitly collected.
+  server.collectHeaders("X-CSRF-Token");
+
   // Seed each simulated ladder with its starting status so the log is not empty
   for (int i = 0; i < 2; i++) {
     peerLastCode[i] = peerStatus(peers[i]);
     peerPushLog(i, peerLastCode[i]);
   }
 
+#if SECURITY_PROXY_PY
+  // Authenticated reverse proxy to the old PC Python dashboard.
+  // Keeping Python alive preserves every database / fire / simulation feature.
+  server.onNotFound([this]() { handleProxyRequest(); });
+#else
   server.on("/", HTTP_GET, [this]() { if (!requireAuth()) return; handleDashboard(); });
   server.on("/api/status", HTTP_GET, [this]() { if (!requireAuth()) return; handleApiStatus(); });
   server.on("/api/ack", HTTP_POST, [this]() { if (!requireAuth() || !requireCsrf()) return; handleApiAck(); });
@@ -447,6 +456,7 @@ void LadderWeb::begin() {
   server.on("/api/peer", HTTP_POST, [this]() { if (!requireAuth() || !requireCsrf()) return; handleApiPeer(); });
   server.on("/api/log", HTTP_GET, [this]() { if (!requireAuth()) return; handleApiLog(); });
   server.on("/api/log/clear", HTTP_POST, [this]() { if (!requireAuth() || !requireCsrf()) return; handleApiLogClear(); });
+#endif
 
   server.begin();
 }
@@ -491,6 +501,117 @@ bool LadderWeb::requireCsrf() {
   server.send(403, "application/json", "{\"ok\":false,\"err\":\"bad csrf token\"}");
   return false;
 }
+
+#if SECURITY_PROXY_PY
+static String proxyUrlEncode(const String &raw) {
+  static const char hex[] = "0123456789ABCDEF";
+  String out;
+  out.reserve(raw.length() * 3);
+  for (size_t i = 0; i < raw.length(); i++) {
+    uint8_t c = (uint8_t)raw[i];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+      out += (char)c;
+    } else {
+      out += '%';
+      out += hex[c >> 4];
+      out += hex[c & 0x0F];
+    }
+  }
+  return out;
+}
+
+void LadderWeb::handleProxyRequest() {
+  if (!requireAuth()) return;
+  if (server.method() == HTTP_POST) {
+    if (!requireCsrf()) return;
+  } else if (server.method() != HTTP_GET) {
+    server.send(405, "text/plain", "Method Not Allowed");
+    return;
+  }
+  bool page = server.method() == HTTP_GET &&
+              (server.uri() == "/" || server.uri() == "/db");
+  proxyToPython(page);
+}
+
+bool LadderWeb::proxyToPython(bool setCsrfCookie) {
+  // Forward the request, including query arguments, to the PC Python server.
+  String target = server.uri();
+  bool first = true;
+  for (int i = 0; i < server.args(); i++) {
+    String name = server.argName(i);
+    if (name == "plain") continue;  // old dashboard only uses query args
+    target += first ? '?' : '&';
+    target += proxyUrlEncode(name);
+    target += '=';
+    target += proxyUrlEncode(server.arg(i));
+    first = false;
+  }
+
+  WiFiClient py;
+  py.setTimeout(5000);
+  if (!py.connect(SECURITY_PY_SERVER_IP, SECURITY_PY_SERVER_PORT)) {
+    server.send(502, "text/plain",
+                "PC Python dashboard is not reachable. Start ladder_server.py on the PC.");
+    return false;
+  }
+
+  bool post = server.method() == HTTP_POST;
+  py.print(post ? "POST " : "GET ");
+  py.print(target);
+  py.print(" HTTP/1.0\r\nHost: ");
+  py.print(SECURITY_PY_SERVER_IP);
+  py.print(':');
+  py.print(SECURITY_PY_SERVER_PORT);
+  py.print("\r\nConnection: close\r\n");
+  if (post) py.print("Content-Length: 0\r\n");
+  py.print("\r\n");
+
+  String statusLine = py.readStringUntil('\n');
+  statusLine.trim();
+  int sp = statusLine.indexOf(' ');
+  if (sp < 0) {
+    py.stop();
+    server.send(502, "text/plain", "Bad response from PC Python dashboard.");
+    return false;
+  }
+  int code = statusLine.substring(sp + 1).toInt();
+  String contentType = "text/html";
+  long contentLength = -1;
+  while (true) {
+    String h = py.readStringUntil('\n');
+    h.trim();
+    if (h.length() == 0) break;
+    int colon = h.indexOf(':');
+    if (colon <= 0) continue;
+    String name = h.substring(0, colon);
+    String value = h.substring(colon + 1);
+    name.trim();
+    value.trim();
+    if (name.equalsIgnoreCase("Content-Type")) contentType = value;
+    else if (name.equalsIgnoreCase("Content-Length")) contentLength = value.toInt();
+  }
+  if (contentLength < 0) {
+    py.stop();
+    server.send(502, "text/plain", "PC Python dashboard sent no Content-Length.");
+    return false;
+  }
+
+  if (setCsrfCookie) {
+    server.sendHeader("Set-Cookie", String("SL_CSRF=") + csrfToken + "; Path=/; SameSite=Strict");
+  }
+  server.sendHeader("Cache-Control", "no-store");
+  server.sendHeader("X-Frame-Options", "DENY");
+  server.sendHeader("X-Content-Type-Options", "nosniff");
+  if (contentLength > 0) {
+    server.send(code, contentType.c_str(), &py, (size_t)contentLength);
+  } else {
+    server.send(code, contentType.c_str(), String());
+  }
+  py.stop();
+  return true;
+}
+#endif
 
 void LadderWeb::handleDashboard() {
   server.sendHeader("Set-Cookie", String("SL_CSRF=") + csrfToken + "; Path=/; SameSite=Strict");
