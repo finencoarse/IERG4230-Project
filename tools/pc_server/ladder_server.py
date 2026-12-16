@@ -130,7 +130,7 @@ DASHBOARD_HTML = r"""
     <b>Event Log</b>
     <div class="fake" id="dLogMeta" style="margin:4px 0;"></div>
     <pre id="dLog"></pre>
-    <button class="red hidden" id="dClearLog" onclick="clearLog()">Clear Log</button>
+  <button class="red hidden" id="dClearLog" onclick="clearLog()">Clear Log + Life</button>
   </div>
 </div>
 
@@ -786,7 +786,7 @@ async function resetFake(){
   builtFor = null;
   loadFake();
 }
-async function clearLog(){ await fetch('/api/log/clear', {method:'POST'}); loadReal(); }
+async function clearLog(){ if(!confirm('Clear the event log and reset lifetime Damage Units for this ladder?')) return; await fetch('/api/log/clear', {method:'POST'}); loadReal(); }
 
 /* ---------------- poll loop ---------------- */
 function poll(){
@@ -1526,6 +1526,32 @@ def du_refresh(con):
                                   unbal=row[7], tilt=row[8], service_min=row[9])
 
 
+def clear_life_usage(lid):
+    """Clear a ladder's saved events and reset its lifetime usage."""
+    con = db_connect()
+    now = int(time.time())
+    try:
+        con.execute("DELETE FROM events WHERE ladder_id=?", (lid,))
+        con.execute("DELETE FROM daily WHERE ladder_id=?", (lid,))
+        con.execute("""
+            INSERT INTO life (ladder_id, first_ts, last_ts, service_min, falls,
+                              overloads, unbal, tilt_events, escalations, acks,
+                              max_load_g, damage_du, updated_ts)
+            VALUES (?,?,?,0,0,0,0,0,0,0,0,0,?)
+            ON CONFLICT(ladder_id) DO UPDATE SET
+                first_ts=excluded.first_ts, last_ts=excluded.last_ts,
+                service_min=0, falls=0, overloads=0, unbal=0, tilt_events=0,
+                escalations=0, acks=0, max_load_g=0, damage_du=0,
+                updated_ts=excluded.updated_ts
+        """, (lid, now, now, now))
+        con.commit()
+        du_refresh(con)   # keep the in-memory Life cards in sync
+    except sqlite3.Error as exc:
+        print("  [db] clear life: %s" % exc, flush=True)
+    finally:
+        con.close()
+
+
 def db_connect(readonly=False):
     if readonly:
         return sqlite3.connect("file:%s?mode=ro" % DB_PATH.replace("\\", "/"), **DB_READONLY)
@@ -2113,6 +2139,8 @@ class H(BaseHTTPRequestHandler):
             self._send(200, "application/json", '{"ok":true}')
         elif u == "/api/log/clear":
             REAL_LOG.clear()
+            DB_LAST["event_idx"] = 0
+            clear_life_usage("LADDER-01")
             self._send(200, "application/json", '{"ok":true}')
         else:
             self._send(200, "application/json", '{"ok":true}')
