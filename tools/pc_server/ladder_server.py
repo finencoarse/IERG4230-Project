@@ -182,7 +182,7 @@ async function loadFleet(){
   const rows = [{
     id:d.id, real:true, floor:d.floor, reg:d.floor_registry,
     pres:(d.baro ? d.baro.pressure_pa / 1000 : 0),
-    code:d.alarm.code, total:d.weight.total_g,
+    code:d.alarm.code, total:d.weight.total_g, life:d.life,
     tilt:d.height.tilt_deg, h:d.height.cm, extra:d.height.accel_g.toFixed(2)+' g',
     roll1:d.height.roll1_deg, pitch1:d.height.pitch1_deg,
     roll2:d.height.roll2_deg, pitch2:d.height.pitch2_deg
@@ -190,7 +190,7 @@ async function loadFleet(){
   d.peers.forEach(p => rows.push({
     id:p.id, real:false, floor:p.floor, reg:p.floor_registry,
     pres:(p.pressure_pa || 0) / 1000,
-    code:p.status, total:p.total_g,
+    code:p.status, total:p.total_g, life:p.life,
     tilt:p.tilt_deg, h:p.height_cm, extra:p.smoke+' / '+p.co2+' ppm'
   }));
 
@@ -224,6 +224,11 @@ async function loadFleet(){
       '<div class="row"><span class="k">Position</span><span>' +
         '<button class="mini" title="move 5 m west (Shift = 25 m)" onclick="event.stopPropagation();movePos(\'' + r.id + '\',event.shiftKey?-25:-5,0)">&#9664;</button> ' +
         '<button class="mini" title="move 5 m east (Shift = 25 m)" onclick="event.stopPropagation();movePos(\'' + r.id + '\',event.shiftKey?25:5,0)">&#9654;</button>' +
+      '</span></div>' +
+      '<div class="row"><span class="k">Life</span><span>' +
+        (r.life && r.life.used_pct != null
+          ? r.life.used_pct.toFixed(1) + '% used &middot; ' + r.life.recommendation
+          : '&mdash;') +
       '</span></div>' +
       '<div class="row"><span class="k">Floor</span><span>' + r.floor + 'F ' +
         '<button class="mini" title="move down one floor" onclick="event.stopPropagation();moveFloor(\'' + r.id + '\',-1)">&#9660;</button> ' +
@@ -1450,6 +1455,50 @@ SELECT g.* FROM gas g JOIN (SELECT ladder_id, MAX(ts) ts FROM gas GROUP BY ladde
 DB_SEEDED = {"done": False}
 DB_LAST = {"gas": 0.0, "sample": 0.0, "event_idx": 0, "episode": None}
 OPEN_EPISODES = {}     # cluster signature -> {"id":..,"lat":..,"lng":..}
+LIFE_CACHE = {}        # ladder_id -> {used_pct, du_left, recommendation, ...}
+
+
+def du_refresh(con):
+    """Lifetime damage units, recomputed from the event log.
+
+    No new API and no extra process: every /api/status already writes events,
+    so we re-derive `life` from them with one idempotent SQL statement and the
+    v_ladder_health view does the rest. Recomputing (instead of adding) means a
+    restart, a replayed event or a duplicate row can never double count.
+    """
+    con.execute("""
+        INSERT INTO life (ladder_id, first_ts, last_ts, service_min, falls, overloads,
+                          unbal, tilt_events, acks, damage_du, updated_ts)
+        SELECT e.ladder_id, MIN(e.ts), MAX(e.ts),
+               CAST((MAX(e.ts) - MIN(e.ts)) / 60 AS INTEGER),
+               SUM(CASE WHEN e.code LIKE '%FALL%' THEN 1 ELSE 0 END),
+               SUM(CASE WHEN e.code LIKE '%OVERLOAD%' THEN 1 ELSE 0 END),
+               SUM(CASE WHEN e.code LIKE '%UNBAL%' AND e.code NOT LIKE '%TILT%' THEN 1 ELSE 0 END),
+               SUM(CASE WHEN e.code LIKE '%TILT%' THEN 1 ELSE 0 END),
+               SUM(COALESCE(e.acked, 0)),
+               SUM(CASE WHEN e.code LIKE '%FALL%'     THEN 500
+                        WHEN e.code LIKE '%OVERLOAD%' THEN 50
+                        WHEN e.code LIKE '%TILT%'     THEN 5
+                        WHEN e.code LIKE '%UNBAL%'    THEN 5
+                        ELSE 0 END)
+               + CAST((MAX(e.ts) - MIN(e.ts)) / 3600 AS INTEGER),
+               CAST(strftime('%s','now') AS INTEGER)
+        FROM events e
+        GROUP BY e.ladder_id
+        ON CONFLICT(ladder_id) DO UPDATE SET
+            last_ts=excluded.last_ts, service_min=excluded.service_min,
+            falls=excluded.falls, overloads=excluded.overloads,
+            unbal=excluded.unbal, tilt_events=excluded.tilt_events,
+            acks=excluded.acks, damage_du=excluded.damage_du,
+            updated_ts=excluded.updated_ts
+    """)
+    LIFE_CACHE.clear()
+    for row in con.execute("SELECT ladder_id, used_pct, du_left, recommendation, damage_du,"
+                           " falls, overloads, unbal, tilt_events, service_min"
+                           " FROM v_ladder_health"):
+        LIFE_CACHE[row[0]] = dict(used_pct=row[1], du_left=row[2], recommendation=row[3],
+                                  damage_du=row[4], falls=row[5], overloads=row[6],
+                                  unbal=row[7], tilt=row[8], service_min=row[9])
 
 
 def db_connect(readonly=False):
@@ -1532,6 +1581,7 @@ def db_persist(d):
                              ev.get("tilt"), ev.get("h"), ev.get("fall", 0),
                              ev.get("ack", 0), json.dumps(ev)))
             DB_LAST["event_idx"] = len(REAL_LOG)
+        du_refresh(con)
 
         f = d["fire"]
         # one row per FIRE, not per request: two separate fires in two places
@@ -1858,6 +1908,7 @@ class H(BaseHTTPRequestHandler):
                           floor=estimate_floor(p["id"], FLOOR_SIM.get(p["id"], {"pos": p["floor"]})["pos"])["floor_est"],
                           floor_registry=p["floor"],
                           pressure_pa=estimate_floor(p["id"], FLOOR_SIM.get(p["id"], {"pos": p["floor"]})["pos"])["pressure_pa"],
+                          life=LIFE_CACHE.get(p["id"]),
                           alert=(p["alert"] or bool(SIM_ALARM["code"])),
                           hazard=(p["s"] > 200 or p["c"] > 1200),
                           status=peer_status(p), total_g=p["wl"] + p["wr"],
@@ -1878,6 +1929,7 @@ class H(BaseHTTPRequestHandler):
                            "roll1_deg": REAL["roll1"], "pitch1_deg": REAL["pitch1"],
                            "roll2_deg": REAL["roll2"], "pitch2_deg": REAL["pitch2"]},
                 "alarm": alarm_view(alive),
+                "life": LIFE_CACHE.get("LADDER-01"),
                 "gas": {"smoke": GAS1["smoke"], "co2": GAS1["co2"],
                         "hazard": GAS1["smoke"] > 200 or GAS1["co2"] > 1200},
                 "fire": fire_estimate(),
